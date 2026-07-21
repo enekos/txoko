@@ -1,0 +1,278 @@
+// txoko gate Worker: auth against D1, membership checks, forwards workspace
+// traffic to the WorkspaceHub DO with trusted identity headers (PROTOCOL §1).
+
+import { ulid, sha256hex, randomToken, json, err, now } from "./util.ts";
+import { signAccess, verifyAccess } from "./tokens.ts";
+export { WorkspaceHub } from "./hub.ts";
+
+export interface Env {
+  DB: D1Database;
+  HUB: DurableObjectNamespace;
+  DEV_AUTH: string;
+  PROTO: string;
+  TXOKO_SIGNING_PRIVATE_JWK: string;
+  TXOKO_SIGNING_PUBLIC_JWK: string;
+}
+
+interface Identity {
+  id: string;
+  handle: string;
+  display_name: string;
+}
+
+const HANDLE_RE = /^[a-z0-9_]{2,32}$/;
+const SLUG_RE = /^[a-z0-9][a-z0-9-]{1,63}$/;
+const REFRESH_TTL_MS = 30 * 24 * 3600 * 1000;
+
+// Naive per-IP limiter for unauthenticated endpoints (free-tier quota armor).
+const ipHits = new Map<string, { n: number; reset: number }>();
+function ipLimited(req: Request, max = 30): boolean {
+  const ip = req.headers.get("cf-connecting-ip") ?? "local";
+  const t = now();
+  const e = ipHits.get(ip);
+  if (!e || t > e.reset) {
+    ipHits.set(ip, { n: 1, reset: t + 60_000 });
+    return false;
+  }
+  e.n++;
+  return e.n > max;
+}
+
+async function body(req: Request): Promise<Record<string, unknown>> {
+  try {
+    const b = await req.json();
+    return typeof b === "object" && b !== null ? (b as Record<string, unknown>) : {};
+  } catch {
+    return {};
+  }
+}
+
+async function audit(env: Env, actor: string, action: string, target: string | null, ws: string | null) {
+  await env.DB.prepare(
+    "INSERT INTO audit_log (workspace_id, actor, action, target, at) VALUES (?,?,?,?,?)")
+    .bind(ws, actor, action, target, now()).run();
+}
+
+async function bearer(env: Env, req: Request): Promise<Identity | null> {
+  const h = req.headers.get("authorization");
+  if (!h?.startsWith("Bearer ")) return null;
+  const claims = await verifyAccess(env.TXOKO_SIGNING_PUBLIC_JWK, h.slice(7));
+  if (!claims) return null;
+  const u = await env.DB.prepare("SELECT id, handle, display_name FROM users WHERE id = ?")
+    .bind(claims.sub).first<Identity>();
+  return u ?? null;
+}
+
+async function membership(env: Env, ws: string, userId: string): Promise<string | null> {
+  const m = await env.DB.prepare(
+    "SELECT role FROM memberships WHERE workspace_id = ? AND user_id = ?")
+    .bind(ws, userId).first<{ role: string }>();
+  return m?.role ?? null;
+}
+
+async function issueSession(env: Env, userId: string, familyId?: string) {
+  const refresh = randomToken();
+  await env.DB.prepare(
+    "INSERT INTO sessions (id, user_id, refresh_hash, family_id, expires_at, created_at) VALUES (?,?,?,?,?,?)")
+    .bind(ulid(), userId, await sha256hex(refresh), familyId ?? ulid(), now() + REFRESH_TTL_MS, now())
+    .run();
+  const { token, exp } = await signAccess(env.TXOKO_SIGNING_PRIVATE_JWK, userId, "dev");
+  return { access: token, access_exp: exp, refresh };
+}
+
+function hub(env: Env, ws: string): DurableObjectStub {
+  return env.HUB.get(env.HUB.idFromName(ws));
+}
+
+/** Forward to the workspace DO with trusted identity headers. */
+function forward(env: Env, ws: string, req: Request, path: string, me: Identity, role: string): Promise<Response> {
+  const url = new URL(req.url);
+  const target = new URL(`https://hub${path}`);
+  target.search = url.search;
+  const headers = new Headers(req.headers);
+  headers.set("X-Txoko-User", me.id);
+  headers.set("X-Txoko-Handle", me.handle);
+  headers.set("X-Txoko-Display", me.display_name);
+  headers.set("X-Txoko-Role", role);
+  return hub(env, ws).fetch(new Request(target, { method: req.method, headers, body: req.body }));
+}
+
+export default {
+  async fetch(req: Request, env: Env): Promise<Response> {
+    const url = new URL(req.url);
+    const p = url.pathname;
+    if (!p.startsWith("/api/v1/")) return err(404, "not_found", "unknown path");
+    const route = p.slice("/api/v1".length);
+    const seg = route.split("/").filter(Boolean);
+
+    try {
+      // ---- public
+      if (route === "/health") return json({ ok: true, proto: Number(env.PROTO) || 1 });
+
+      if (route === "/auth/dev" && req.method === "POST") {
+        if (env.DEV_AUTH !== "1") return err(403, "dev_auth_disabled", "dev auth is disabled");
+        if (ipLimited(req)) return err(429, "rate_limited", "too many attempts");
+        const b = await body(req);
+        const handle = String(b.handle ?? "").toLowerCase();
+        const display = String(b.display_name ?? "").slice(0, 80);
+        if (!HANDLE_RE.test(handle)) return err(400, "bad_handle", "handle must be [a-z0-9_]{2,32}");
+        if (!display) return err(400, "bad_display_name", "display_name required");
+        let user = await env.DB.prepare("SELECT id, handle, display_name FROM users WHERE handle = ?")
+          .bind(handle).first<Identity>();
+        if (!user) {
+          user = { id: ulid(), handle, display_name: display };
+          await env.DB.prepare("INSERT INTO users (id, handle, display_name, created_at) VALUES (?,?,?,?)")
+            .bind(user.id, user.handle, user.display_name, now()).run();
+          await audit(env, user.id, "user.create", user.id, null);
+        }
+        const s = await issueSession(env, user.id);
+        await audit(env, user.id, "auth.login", null, null);
+        return json({ user, ...s });
+      }
+
+      if (route === "/auth/refresh" && req.method === "POST") {
+        if (ipLimited(req, 60)) return err(429, "rate_limited", "too many attempts");
+        const b = await body(req);
+        const hash = await sha256hex(String(b.refresh ?? ""));
+        const row = await env.DB.prepare(
+          "SELECT id, user_id, family_id, expires_at, rotated_at, revoked_at FROM sessions WHERE refresh_hash = ?")
+          .bind(hash).first<{ id: string; user_id: string; family_id: string; expires_at: number; rotated_at: number | null; revoked_at: number | null }>();
+        if (!row || row.revoked_at || row.expires_at < now()) {
+          return err(401, "invalid_refresh", "refresh token not valid");
+        }
+        if (row.rotated_at) {
+          // Reuse of a rotated token = theft signal → revoke the whole family.
+          await env.DB.prepare("UPDATE sessions SET revoked_at = ? WHERE family_id = ?")
+            .bind(now(), row.family_id).run();
+          await audit(env, row.user_id, "auth.token_reuse", row.family_id, null);
+          return err(401, "token_reuse", "refresh token reuse detected; session family revoked");
+        }
+        await env.DB.prepare("UPDATE sessions SET rotated_at = ? WHERE id = ?").bind(now(), row.id).run();
+        const s = await issueSession(env, row.user_id, row.family_id);
+        return json(s);
+      }
+
+      if (route === "/auth/logout" && req.method === "POST") {
+        const b = await body(req);
+        const hash = await sha256hex(String(b.refresh ?? ""));
+        const row = await env.DB.prepare("SELECT family_id, user_id FROM sessions WHERE refresh_hash = ?")
+          .bind(hash).first<{ family_id: string; user_id: string }>();
+        if (row) {
+          await env.DB.prepare("UPDATE sessions SET revoked_at = ? WHERE family_id = ?")
+            .bind(now(), row.family_id).run();
+          await audit(env, row.user_id, "auth.logout", null, null);
+        }
+        return json({ ok: true });
+      }
+
+      // WS upgrade is forwarded unauthenticated — the DO authenticates the hello
+      // frame itself (native WS clients cannot set an Authorization header).
+      if (seg[0] === "w" && seg.length === 3 && seg[2] === "ws" && req.method === "GET" &&
+          req.headers.get("upgrade")?.toLowerCase() === "websocket") {
+        return hub(env, seg[1]).fetch(req);
+      }
+
+      // ---- authenticated
+      const me = await bearer(env, req);
+      if (!me) return err(401, "unauthorized", "missing or invalid access token");
+
+      if (route === "/me" && req.method === "GET") {
+        const ws = await env.DB.prepare(
+          `SELECT w.id, w.slug, w.name, m.role FROM workspaces w
+           JOIN memberships m ON m.workspace_id = w.id WHERE m.user_id = ? ORDER BY w.name`)
+          .bind(me.id).all();
+        return json({ user: me, workspaces: ws.results });
+      }
+
+      if (route === "/workspaces" && req.method === "POST") {
+        const b = await body(req);
+        const name = String(b.name ?? "").trim().slice(0, 80);
+        const slug = String(b.slug ?? "").toLowerCase();
+        if (!name) return err(400, "bad_name", "name required");
+        if (!SLUG_RE.test(slug)) return err(400, "bad_slug", "slug must be [a-z0-9-]{2,64}");
+        const exists = await env.DB.prepare("SELECT id FROM workspaces WHERE slug = ?").bind(slug).first();
+        if (exists) return err(409, "slug_taken", "slug already in use");
+        const id = ulid();
+        await env.DB.batch([
+          env.DB.prepare("INSERT INTO workspaces (id, slug, name, owner_id, created_at) VALUES (?,?,?,?,?)")
+            .bind(id, slug, name, me.id, now()),
+          env.DB.prepare("INSERT INTO memberships (workspace_id, user_id, role, created_at) VALUES (?,?,?,?)")
+            .bind(id, me.id, "owner", now()),
+        ]);
+        const init = await hub(env, id).fetch(new Request("https://hub/internal/init", {
+          method: "POST",
+          body: JSON.stringify({ workspace: { id, slug, name }, owner: me }),
+        }));
+        if (!init.ok) return err(500, "hub_init_failed", "workspace hub init failed");
+        await audit(env, me.id, "workspace.create", id, id);
+        return json({ workspace: { id, slug, name, role: "owner" } });
+      }
+
+      // /workspaces/:ws/invites
+      if (seg[0] === "workspaces" && seg[2] === "invites" && req.method === "POST") {
+        const ws = seg[1];
+        const role = await membership(env, ws, me.id);
+        if (role !== "owner" && role !== "admin") return err(403, "forbidden", "admin or owner required");
+        const code = randomToken(9); // 12 chars b64url
+        const expires = now() + 7 * 24 * 3600 * 1000;
+        await env.DB.prepare(
+          "INSERT INTO invites (id, workspace_id, code_hash, created_by, expires_at) VALUES (?,?,?,?,?)")
+          .bind(ulid(), ws, await sha256hex(code), me.id, expires).run();
+        await audit(env, me.id, "invite.create", null, ws);
+        return json({ code, expires_at: expires });
+      }
+
+      if (route === "/invites/redeem" && req.method === "POST") {
+        const b = await body(req);
+        const hash = await sha256hex(String(b.code ?? ""));
+        const inv = await env.DB.prepare(
+          "SELECT id, workspace_id, expires_at, max_uses, uses FROM invites WHERE code_hash = ?")
+          .bind(hash).first<{ id: string; workspace_id: string; expires_at: number; max_uses: number; uses: number }>();
+        if (!inv || inv.expires_at < now() || inv.uses >= inv.max_uses) {
+          return err(404, "invalid_invite", "invite not valid");
+        }
+        const already = await membership(env, inv.workspace_id, me.id);
+        if (!already) {
+          await env.DB.batch([
+            env.DB.prepare("INSERT INTO memberships (workspace_id, user_id, role, created_at) VALUES (?,?,?,?)")
+              .bind(inv.workspace_id, me.id, "member", now()),
+            env.DB.prepare("UPDATE invites SET uses = uses + 1 WHERE id = ?").bind(inv.id),
+          ]);
+          await hub(env, inv.workspace_id).fetch(new Request("https://hub/internal/member-add", {
+            method: "POST",
+            body: JSON.stringify({ user: me, role: "member" }),
+          }));
+          await audit(env, me.id, "invite.redeem", inv.id, inv.workspace_id);
+        }
+        const w = await env.DB.prepare("SELECT id, slug, name FROM workspaces WHERE id = ?")
+          .bind(inv.workspace_id).first();
+        return json({ workspace: { ...(w as object), role: already ?? "member" } });
+      }
+
+      // /w/:ws/... → forwarded to the workspace DO
+      if (seg[0] === "w" && seg.length >= 2) {
+        const ws = seg[1];
+        const role = await membership(env, ws, me.id);
+        if (!role) return err(403, "not_a_member", "not a member of this workspace");
+        const rest = "/" + seg.slice(2).join("/");
+
+        if (rest === "/ws" && req.method === "GET") {
+          // WebSocket upgrade: pass straight through; the DO authenticates hello itself.
+          return hub(env, ws).fetch(req);
+        }
+        const allowed =
+          (rest.startsWith("/ch/") && req.method === "GET") ||   // messages page
+          (rest.startsWith("/ch/") && req.method === "POST") ||  // join/leave/members
+          (rest === "/search" && req.method === "GET") ||
+          (rest === "/channels" && req.method === "POST") ||
+          (rest === "/dms" && req.method === "POST");
+        if (!allowed) return err(404, "not_found", "unknown workspace route");
+        return forward(env, ws, req, rest, me, role);
+      }
+
+      return err(404, "not_found", "unknown route");
+    } catch (e) {
+      return err(500, "internal", e instanceof Error ? e.message : "error");
+    }
+  },
+} satisfies ExportedHandler<Env>;

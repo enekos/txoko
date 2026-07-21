@@ -1,0 +1,344 @@
+// Full-protocol e2e against a self-booted `wrangler dev` (local simulators only).
+//   node e2e/e2e.mjs
+// Boots on port 8788, applies D1 migrations, runs the scenario, tears down.
+
+import { spawn, execSync } from "node:child_process";
+import { fileURLToPath } from "node:url";
+import { dirname, join } from "node:path";
+
+const here = dirname(fileURLToPath(import.meta.url));
+const serverDir = join(here, "..");
+const PORT = 8788;
+const BASE = `http://127.0.0.1:${PORT}`;
+
+let passed = 0, failed = 0;
+function check(name, cond, detail = "") {
+  if (cond) { passed++; console.log(`PASS ${name}`); }
+  else { failed++; console.log(`FAIL ${name} ${detail}`); }
+}
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+async function api(method, path, { token, body } = {}) {
+  const res = await fetch(`${BASE}/api/v1${path}`, {
+    method,
+    headers: {
+      ...(body ? { "content-type": "application/json" } : {}),
+      ...(token ? { authorization: `Bearer ${token}` } : {}),
+    },
+    body: body ? JSON.stringify(body) : undefined,
+  });
+  let json = null;
+  try { json = await res.json(); } catch { /* empty */ }
+  return { status: res.status, json };
+}
+
+class Client {
+  constructor(name) {
+    this.name = name;
+    this.frames = [];
+    this.waiters = [];
+    this.closed = null;
+  }
+  connect(wsId, token, cursors) {
+    return new Promise((resolve, reject) => {
+      this.ws = new WebSocket(`ws://127.0.0.1:${PORT}/api/v1/w/${wsId}/ws`);
+      this.ws.onopen = () => {
+        this.ws.send(JSON.stringify({ t: "hello", tok: token, ...(cursors ? { cursors } : {}) }));
+        resolve();
+      };
+      this.ws.onerror = (e) => reject(new Error(`ws error for ${this.name}`));
+      this.ws.onclose = (e) => { this.closed = { code: e.code, reason: e.reason }; };
+      this.ws.onmessage = (m) => {
+        const f = JSON.parse(m.data);
+        this.frames.push(f);
+        for (const w of [...this.waiters]) {
+          if (w.pred(f)) {
+            this.waiters.splice(this.waiters.indexOf(w), 1);
+            w.resolve(f);
+          }
+        }
+      };
+    });
+  }
+  send(frame) { this.ws.send(JSON.stringify(frame)); }
+  // Waits for a frame matching pred — checks history first, then live frames.
+  wait(pred, timeoutMs = 6000) {
+    const hit = this.frames.find(pred);
+    if (hit) return Promise.resolve(hit);
+    return new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error("timeout waiting for frame")), timeoutMs);
+      this.waiters.push({ pred, resolve: (f) => { clearTimeout(timer); resolve(f); } });
+    });
+  }
+  waitClose(timeoutMs = 6000) {
+    return new Promise((resolve, reject) => {
+      const t0 = Date.now();
+      const poll = () => {
+        if (this.closed) return resolve(this.closed);
+        if (Date.now() - t0 > timeoutMs) return reject(new Error("timeout waiting for close"));
+        setTimeout(poll, 50);
+      };
+      poll();
+    });
+  }
+  close() { try { this.ws?.close(); } catch { /* gone */ } }
+}
+
+// ---------- boot wrangler dev
+
+console.log("applying D1 migrations (local)…");
+execSync("npx wrangler d1 migrations apply DB --local", { cwd: serverDir, stdio: "inherit" });
+
+console.log("booting wrangler dev…");
+const wrangler = spawn("npx", ["wrangler", "dev", "--port", String(PORT)], {
+  cwd: serverDir,
+  stdio: ["ignore", "pipe", "pipe"],
+});
+let bootLog = "";
+wrangler.stdout.on("data", (d) => { bootLog += d; });
+wrangler.stderr.on("data", (d) => { bootLog += d; });
+
+async function waitReady() {
+  for (let i = 0; i < 120; i++) {
+    try {
+      const r = await fetch(`${BASE}/api/v1/health`);
+      if (r.ok) return true;
+    } catch { /* not up yet */ }
+    await sleep(500);
+  }
+  return false;
+}
+
+function teardown(code) {
+  try { wrangler.kill("SIGTERM"); } catch { /* gone */ }
+  setTimeout(() => {
+    try { wrangler.kill("SIGKILL"); } catch { /* gone */ }
+    process.exit(code);
+  }, 1000);
+}
+
+process.on("SIGINT", () => teardown(130));
+
+// ---------- scenario
+
+const tag = Math.random().toString(36).slice(2, 8);
+
+async function main() {
+  if (!(await waitReady())) {
+    console.error("wrangler dev did not become ready. boot log tail:\n" + bootLog.slice(-2000));
+    return teardown(1);
+  }
+
+  // health
+  const health = await api("GET", "/health");
+  check("health", health.status === 200 && health.json.ok === true && health.json.proto === 1);
+
+  // ---- auth
+  const ana = (await api("POST", "/auth/dev", { body: { handle: `ana_${tag}`, display_name: "Ana" } })).json;
+  const mikel = (await api("POST", "/auth/dev", { body: { handle: `mikel_${tag}`, display_name: "Mikel" } })).json;
+  check("auth: dev users created", !!ana?.access && !!mikel?.access);
+
+  const rot = await api("POST", "/auth/refresh", { body: { refresh: ana.refresh } });
+  check("auth: refresh rotates", rot.status === 200 && rot.json.refresh && rot.json.refresh !== ana.refresh);
+  const reuse = await api("POST", "/auth/refresh", { body: { refresh: ana.refresh } });
+  check("auth: refresh reuse → 401 token_reuse", reuse.status === 401 && reuse.json.error?.code === "token_reuse");
+  // family revoked → even the rotated token is now dead
+  const afterRevoke = await api("POST", "/auth/refresh", { body: { refresh: rot.json.refresh } });
+  check("auth: family revoked after reuse", afterRevoke.status === 401);
+  // get ana a fresh session
+  const ana2 = (await api("POST", "/auth/dev", { body: { handle: `ana_${tag}`, display_name: "Ana" } })).json;
+  const anaTok = ana2.access;
+  const mikelTok = mikel.access;
+
+  // bad token rejected on REST
+  const bad = await api("GET", "/me", { token: "t1.AAAA.BBBB" });
+  check("auth: bad access token → 401", bad.status === 401);
+
+  // ---- workspace + invite
+  const ws = (await api("POST", "/workspaces", { token: anaTok, body: { name: "Selftest", slug: `st-${tag}` } })).json.workspace;
+  check("workspace: created", !!ws?.id);
+  const invite = (await api("POST", `/workspaces/${ws.id}/invites`, { token: anaTok, body: {} })).json;
+  check("invite: created", typeof invite.code === "string" && invite.code.length >= 10);
+  const forbidden = await api("POST", `/workspaces/${ws.id}/invites`, { token: mikelTok, body: {} });
+  check("invite: non-member cannot mint", forbidden.status === 403);
+  const redeemed = (await api("POST", "/invites/redeem", { token: mikelTok, body: { code: invite.code } })).json;
+  check("invite: redeemed", redeemed?.workspace?.id === ws.id);
+
+  const meMikel = (await api("GET", "/me", { token: mikelTok })).json;
+  check("me: mikel sees workspace", meMikel.workspaces.some((w) => w.id === ws.id));
+
+  // membership required for /w/*
+  const outsider = (await api("POST", "/auth/dev", { body: { handle: `evil_${tag}`, display_name: "Evil" } })).json;
+  const denied = await api("GET", `/w/${ws.id}/search?q=hello`, { token: outsider.access });
+  check("gate: non-member blocked from workspace routes", denied.status === 403);
+
+  // ---- WS: connect both
+  const A = new Client("ana");
+  const B = new Client("mikel");
+  await A.connect(ws.id, anaTok);
+  await B.connect(ws.id, mikelTok);
+  const welcomeA = await A.wait((f) => f.t === "welcome");
+  const welcomeB = await B.wait((f) => f.t === "welcome");
+  check("ws: welcomes received", !!welcomeA && !!welcomeB);
+  const general = welcomeA.channels.find((c) => c.name === "general");
+  check("welcome: #general exists + member", !!general && general.member === true);
+  check("welcome: mikel is member of #general (invite auto-join)",
+    welcomeB.channels.find((c) => c.name === "general")?.member === true);
+  check("welcome: members listed", welcomeA.members.length >= 2);
+
+  // presence: B should see A (A connected first, might be in welcome presence or a diff)
+  const presenceOK = welcomeB.presence.includes(ana2.user.id) ||
+    await B.wait((f) => f.t === "presence" && f.join?.includes(ana2.user.id), 3000).then(() => true).catch(() => false);
+  check("presence: B sees A online", presenceOK);
+
+  // ---- messaging
+  A.send({ t: "msg", cid: "CIDA1", ch: general.id, body: `kaixo mundua @mikel_${tag}` });
+  const ack1 = await A.wait((f) => f.t === "ack" && f.cid === "CIDA1");
+  check("msg: ack with seq 1", ack1.seq === 1 && !!ack1.id);
+  const evB = await B.wait((f) => f.t === "ev" && f.ev?.k === "message.new" && f.ev.msg.body.includes("kaixo"));
+  check("msg: delivered to B", evB.ev.msg.author === ana2.user.id);
+  check("msg: mentions extracted", Array.isArray(evB.ev.msg.mentions) && evB.ev.msg.mentions.includes(mikel.user.id));
+
+  // idempotency: resend same cid → same ack
+  A.send({ t: "msg", cid: "CIDA1", ch: general.id, body: "kaixo mundua (dup)" });
+  const ackDup = await A.wait((f) => f.t === "ack" && f.cid === "CIDA1" && f.seq === 1, 4000);
+  check("msg: cid resend returns original ack", ackDup.id === ack1.id);
+
+  // ordering: 5 rapid → B receives seq 2..6 in order
+  for (let i = 1; i <= 5; i++) A.send({ t: "msg", cid: `CIDN${i}`, ch: general.id, body: `n-${i}` });
+  await B.wait((f) => f.t === "ev" && f.ev?.k === "message.new" && f.ev.msg.body === "n-5");
+  const seqs = B.frames.filter((f) => f.t === "ev" && f.ev?.k === "message.new" && f.ev.msg.body.startsWith("n-"))
+    .map((f) => f.ev.msg.seq);
+  check("order: seq 2..6 strictly increasing", JSON.stringify(seqs) === JSON.stringify([2, 3, 4, 5, 6]), JSON.stringify(seqs));
+
+  // edit / delete propagate
+  A.send({ t: "edit", id: ack1.id, body: "kaixo edited" });
+  const evEdit = await B.wait((f) => f.t === "ev" && f.ev?.k === "message.edit" && f.ev.id === ack1.id);
+  check("edit: propagates", evEdit.ev.body === "kaixo edited");
+  const ackN1 = await A.wait((f) => f.t === "ack" && f.cid === "CIDN1");
+  A.send({ t: "del", id: ackN1.id });
+  await B.wait((f) => f.t === "ev" && f.ev?.k === "message.del" && f.ev.id === ackN1.id);
+  check("del: propagates", true);
+
+  // B cannot edit A's message
+  B.send({ t: "edit", id: ack1.id, body: "hijacked" });
+  const editErr = await B.wait((f) => f.t === "err" && f.code === "forbidden");
+  check("edit: author-only enforced", !!editErr);
+
+  // reactions
+  B.send({ t: "react", id: ack1.id, emoji: "🔥", on: true });
+  const evReact = await A.wait((f) => f.t === "ev" && f.ev?.k === "reaction" && f.ev.id === ack1.id);
+  check("react: propagates", evReact.ev.emoji === "🔥" && evReact.ev.on === true);
+
+  // typing (B types, A hears; coalesced server-side)
+  B.send({ t: "typing", ch: general.id });
+  const typingA = await A.wait((f) => f.t === "typing" && f.ch === general.id);
+  check("typing: forwarded", typingA.user === mikel.user.id);
+
+  // cursor: A's second device gets the echo
+  const A2 = new Client("ana-2nd");
+  await A2.connect(ws.id, anaTok);
+  await A2.wait((f) => f.t === "welcome");
+  A.send({ t: "cursor", ch: general.id, seq: 6 });
+  const cursorEcho = await A2.wait((f) => f.t === "ev" && f.ev?.k === "cursor" && f.ev.seq === 6);
+  check("cursor: echoes to same-user other device", cursorEcho.ch === general.id);
+  A2.close();
+
+  // ---- offline + resume
+  B.close();
+  await sleep(400);
+  for (let i = 1; i <= 3; i++) A.send({ t: "msg", cid: `CIDM${i}`, ch: general.id, body: `missed-${i}` });
+  await A.wait((f) => f.t === "ack" && f.cid === "CIDM3");
+  const B2 = new Client("mikel-resumed");
+  await B2.connect(ws.id, mikelTok, { [general.id]: 6 });
+  const welcomeB2 = await B2.wait((f) => f.t === "welcome");
+  const missed = welcomeB2.missed?.[general.id] ?? [];
+  const missedBodies = missed.map((e) => e.msg?.body);
+  check("resume: missed replay has exactly the 3 messages",
+    missedBodies.filter((b) => b?.startsWith("missed-")).length === 3, JSON.stringify(missedBodies));
+  check("resume: unread count reflects cursor",
+    welcomeB2.channels.find((c) => c.id === general.id).unread >= 3);
+
+  // ---- REST backfill
+  const page = (await api("GET", `/w/${ws.id}/ch/${general.id}/messages?after_seq=0&limit=200`, { token: anaTok })).json;
+  check("backfill: all messages via after_seq", page.messages.length >= 9);
+  check("backfill: ascending seq", page.messages.every((m, i, a) => i === 0 || a[i - 1].seq < m.seq));
+  const older = (await api("GET", `/w/${ws.id}/ch/${general.id}/messages?before_seq=3&limit=10`, { token: anaTok })).json;
+  check("backfill: before_seq returns seq<3", older.messages.every((m) => m.seq < 3) && older.messages.length === 2);
+  check("backfill: tombstone kept with empty body",
+    page.messages.some((m) => m.deleted_at && m.body === ""));
+
+  // ---- private channel isolation
+  // (Ana has sent 9 messages in <10 s; let her 10-per-10s bucket decay first.)
+  await sleep(10_200);
+  const priv = (await api("POST", `/w/${ws.id}/channels`, { token: anaTok, body: { name: `secret-${tag}`, kind: "private" } })).json.channel;
+  check("channel: private created", !!priv?.id);
+  A.send({ t: "msg", cid: "CIDS1", ch: priv.id, body: "topsecret zaphod" });
+  await A.wait((f) => f.t === "ack" && f.cid === "CIDS1");
+  const searchMikel = (await api("GET", `/w/${ws.id}/search?q=zaphod`, { token: mikelTok })).json;
+  check("private: hidden from non-member search", searchMikel.results.length === 0);
+  const msgsMikel = await api("GET", `/w/${ws.id}/ch/${priv.id}/messages`, { token: mikelTok });
+  check("private: messages 403 for non-member", msgsMikel.status === 403);
+  // add mikel → now visible
+  await api("POST", `/w/${ws.id}/ch/${priv.id}/members`, { token: anaTok, body: { user_id: mikel.user.id } });
+  const searchMikel2 = (await api("GET", `/w/${ws.id}/search?q=zaphod`, { token: mikelTok })).json;
+  check("private: visible after member add", searchMikel2.results.length === 1);
+
+  // ---- search
+  const s1 = (await api("GET", `/w/${ws.id}/search?q=edited`, { token: mikelTok })).json;
+  check("search: finds edited body", s1.results.some((r) => r.msg.id === ack1.id));
+
+  // ---- DMs
+  const dm = (await api("POST", `/w/${ws.id}/dms`, { token: anaTok, body: { user_id: mikel.user.id } })).json.channel;
+  const dm2 = (await api("POST", `/w/${ws.id}/dms`, { token: mikelTok, body: { user_id: ana2.user.id } })).json.channel;
+  check("dm: idempotent canonical channel", dm.id === dm2.id && dm.kind === "dm");
+
+  // ---- rate limit: 11th rapid message rejected
+  const C = new Client("rate");
+  const rateUser = (await api("POST", "/auth/dev", { body: { handle: `rate_${tag}`, display_name: "Rate" } })).json;
+  await api("POST", "/invites/redeem", { token: rateUser.access, body: { code: invite.code } });
+  await C.connect(ws.id, rateUser.access);
+  await C.wait((f) => f.t === "welcome");
+  for (let i = 1; i <= 11; i++) C.send({ t: "msg", cid: `CIDR${i}`, ch: general.id, body: `spam-${i}` });
+  const rl = await C.wait((f) => f.t === "err" && f.code === "rate_limited");
+  check("rate limit: 11th message → err rate_limited", !!rl.cid);
+  C.close();
+
+  // ---- oversize frame → 1009
+  const D = new Client("oversize");
+  await D.connect(ws.id, anaTok);
+  await D.wait((f) => f.t === "welcome");
+  D.send({ t: "msg", cid: "CIDBIG", ch: general.id, body: "x".repeat(20000) });
+  const closedBig = await D.waitClose();
+  check("oversize frame → close 1009", closedBig.code === 1009, `got ${closedBig.code}`);
+
+  // ---- bad hello → 4001
+  const E = new Client("badtok");
+  await E.connect(ws.id, "t1.bogus.bogus");
+  const closedBad = await E.waitClose();
+  check("bad token hello → close 4001", closedBad.code === 4001, `got ${closedBad.code}`);
+
+  // ---- unknown frames: server strikes, client-direction ignored
+  const F = new Client("strikes");
+  await F.connect(ws.id, anaTok);
+  await F.wait((f) => f.t === "welcome");
+  F.send({ t: "nonsense" });
+  const strikeErr = await F.wait((f) => f.t === "err" && f.code === "unknown_frame");
+  check("unknown frame → err", !!strikeErr);
+  F.close();
+
+  A.close();
+  B2.close();
+}
+
+main()
+  .then(() => {
+    console.log(`\n${passed} passed, ${failed} failed`);
+    teardown(failed ? 1 : 0);
+  })
+  .catch((e) => {
+    console.error("E2E fatal:", e);
+    console.log(`\n${passed} passed, ${failed} failed (fatal abort)`);
+    teardown(1);
+  });

@@ -1,0 +1,19 @@
+{
+  "name": "txoko",
+  "main": "src/index.ts",
+  "compatibility_date": "2025-07-01",
+  "durable_objects": {
+    "bindings": [{ "name": "HUB", "class_name": "WorkspaceHub" }]
+  },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["WorkspaceHub"] }],
+  "d1_databases": [
+    { "binding": "DB", "database_name": "txoko", "database_id": "txoko-local" }
+  ],
+  "vars": {
+    "DEV_AUTH": "1",
+    "PROTO": "1",
+    // DEV keypair only — production uses `wrangler secret put` for the private half.
+    "TXOKO_SIGNING_PRIVATE_JWK": "{\"kty\":\"EC\",\"x\":\"3DiiSg-PxPsMnZIIIP9p8Miu8yNiiev5MH6DjclfzMQ\",\"y\":\"JFKDZMqiV6hLSfi9pw_TNkpH0ue-bgCCMQRlHntxk-k\",\"crv\":\"P-256\",\"d\":\"eANiii8vCjQO8LZ0ZM0vT6zp8UMC5jWflt3eTlP04sE\"}",
+    "TXOKO_SIGNING_PUBLIC_JWK": "{\"kty\":\"EC\",\"x\":\"3DiiSg-PxPsMnZIIIP9p8Miu8yNiiev5MH6DjclfzMQ\",\"y\":\"JFKDZMqiV6hLSfi9pw_TNkpH0ue-bgCCMQRlHntxk-k\",\"crv\":\"P-256\"}"
+  }
+}
