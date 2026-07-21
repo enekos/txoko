@@ -48,13 +48,13 @@ swift run txoko
 Sign in with any handle (dev auth), create a workspace, invite a second user with
 an invite code (run a second dev-auth login from another machine/user to chat).
 
-## Test matrix (all green as of 2026-07-21)
+## Test matrix (all green as of 2026-07-22)
 
 | Suite | What | Count |
 |---|---|---|
-| `server: pnpm test` | txoko-text parser vs shared vectors | 29 |
-| `server: pnpm e2e` | full protocol against self-booted wrangler dev — auth rotation/reuse detection, invites, WS welcome/presence, ordering, idempotency, edit/del/react/typing/cursor, resume replay, backfill, private-channel isolation, FTS search, DMs, rate limits, oversize/bad-token closes | 44 |
-| `app: swift run txoko-tests` | parser vectors + ULID + store + frame codec | 49 |
+| `server: pnpm test` | txoko-text parser vs shared vectors | 46 |
+| `server: pnpm e2e` | full protocol against self-booted wrangler dev — auth rotation/reuse detection, invites, WS welcome/presence, ordering, idempotency, edit/del/react/typing/cursor, resume replay, backfill, private-channel isolation, search filters/snippets, DMs, rate limits, oversize/bad-token closes, profiles/avatars, PATs, REST post, webhooks | 80 |
+| `app: swift run txoko-tests` | parser vectors + ULID + store + frame codec + notification policy | 106 |
 | `app: swift run txoko-selftest <url>` | headless client core vs live server — optimistic send/ack, cross-client delivery, offline outbox, resume | 18 |
 
 ## What the UX does
@@ -65,7 +65,18 @@ an invite code (run a second dev-auth login from another machine/user to chat).
 - **⌘K palette**: channels, people, actions — fuzzy matched, frecency-ranked.
 - **Catch Up (⇧⌘A)**: unreads as a swipeable stack; → marks read, ⏎ replies inline.
 - **Threads** (single-level), reactions, presence, typing, mention badges (+ Dock badge),
-  per-channel read cursors synced across devices, FTS5 search, edit (⌘↑ / ↑) and delete.
+  per-channel read cursors synced across devices, edit (⌘↑ / ↑) and delete.
+- **Native notifications**: banners for mentions + DMs (packaged .app builds),
+  per-channel all/mentions/mute via right-click, click-to-jump, auto-cleared on read.
+- **Profiles**: pictures (256² avatars, cached by content etag) + display name + bio;
+  click any avatar for the profile card.
+- **Rich text**: bold/italic/strikethrough/code/code blocks/links/mentions/#refs plus
+  quote (`> `) and bullet (`- `) lines — one 10-construct grammar, two parsers, one
+  shared vector suite.
+- **Search that finds things**: FTS5 porter stemming, `from:@who in:#where has:link
+  before:/after:date` filters, ranked results with highlighted snippets, ↑/↓/⏎ nav.
+- **Public API** (`docs/API.md`): `txk_` personal access tokens, REST message posting,
+  and Slack-style incoming webhooks that post as BOT-badged bot users.
 
 ## Security notes (see SPEC §7)
 
@@ -84,4 +95,6 @@ an invite code (run a second dev-auth login from another machine/user to chat).
 - **ES256** access tokens instead of Ed25519 (SPEC's documented fallback).
 - txoko-text is implemented twice (TS + Swift) against **shared vectors** instead of
   one Rust/WASM core; the WASM crate is a later milestone.
-- No files/R2, no push notifications yet (SPEC M4).
+- No files/R2 yet (SPEC M4); avatars live in D1 (small, client-downscaled, etag-cached).
+- Notifications are local (client-side, connected app) — APNs push for closed apps is
+  still the SPEC §9 spike.
