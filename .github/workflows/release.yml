@@ -1,0 +1,35 @@
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  macos-app:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build, sign (ad-hoc), package
+        run: |
+          chmod +x scripts/package-app.sh
+          scripts/package-app.sh "${GITHUB_REF_NAME#v}"
+
+      - name: Smoke-check bundle
+        run: |
+          codesign --verify dist/txoko.app
+          plutil -lint dist/txoko.app/Contents/Info.plist
+          test -f dist/txoko-macos.zip
+
+      - name: Publish GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" \
+            --title "txoko $GITHUB_REF_NAME" \
+            --generate-notes \
+            dist/txoko-macos.zip \
+          || gh release upload "$GITHUB_REF_NAME" dist/txoko-macos.zip --clobber

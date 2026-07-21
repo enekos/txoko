@@ -14,7 +14,23 @@ shared/  txoko-text conformance vectors (both parsers must pass)
 docs/    full product/architecture spec
 ```
 
-## Run it
+## Install (macOS)
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/enekos/txoko/master/install.sh | sh
+```
+
+…or download `txoko-macos.zip` from the [latest release](https://github.com/enekos/txoko/releases/latest)
+and drop `txoko.app` into Applications. Releases are built by GitHub Actions on every
+`v*` tag (`.github/workflows/release.yml` → `scripts/package-app.sh`). Builds are
+ad-hoc signed (no Apple Developer ID yet): the installer clears the quarantine bit;
+manual downloads need one right-click → Open.
+
+Point the app at any txoko server — the hosted one (ask the owner for the instance
+key) or your own (see `server/README.md` → Deploy for self-hosting on Cloudflare's
+free tier).
+
+## Run from source
 
 **Server** (local — no Cloudflare account needed):
 ```sh
