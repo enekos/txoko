@@ -52,6 +52,8 @@ public final class SQLiteStore: @unchecked Sendable {
             PRIMARY KEY(ws, msg_id, user, emoji));
         CREATE TABLE IF NOT EXISTS outbox(
             cid TEXT PRIMARY KEY, ws TEXT, ch TEXT, body TEXT, thread TEXT, created_at INTEGER);
+        CREATE TABLE IF NOT EXISTS drafts(
+            ws TEXT, ch TEXT, body TEXT, updated_at INTEGER, PRIMARY KEY(ws, ch));
         CREATE TABLE IF NOT EXISTS frecency(key TEXT PRIMARY KEY, hits INTEGER DEFAULT 0, last INTEGER);
         """)
     }
@@ -144,6 +146,7 @@ public final class SQLiteStore: @unchecked Sendable {
             run("DELETE FROM workspaces", []); run("DELETE FROM users", [])
             run("DELETE FROM channels", []); run("DELETE FROM messages", [])
             run("DELETE FROM reactions", []); run("DELETE FROM outbox", [])
+            run("DELETE FROM drafts", [])
         }
     }
 
@@ -280,6 +283,10 @@ public final class SQLiteStore: @unchecked Sendable {
         q.sync { run("UPDATE messages SET state=2 WHERE ws=? AND cid=?", [ws, cid]) }
     }
 
+    public func markSending(_ ws: String, cid: String) {
+        q.sync { _ = run("UPDATE messages SET state=1 WHERE ws=? AND cid=?", [ws, cid]) }
+    }
+
     public func applyEdit(_ ws: String, id: String, body: String, editedAt: Int64) {
         q.sync { run("UPDATE messages SET body=?, edited_at=? WHERE ws=? AND id=?", [body, editedAt, ws, id]) }
     }
@@ -324,6 +331,7 @@ public final class SQLiteStore: @unchecked Sendable {
                                 body: self.text(s, 4), thread: self.textOpt(s, 5),
                                 at: self.i64(s, 6), edited_at: self.i64Opt(s, 7),
                                 deleted_at: self.i64Opt(s, 8))
+                m.state = SendState(rawValue: Int(self.i64(s, 9))) ?? .synced
                 m.reactions = reactions[m.id] ?? []
                 out.append(m)
             }
@@ -376,6 +384,31 @@ public final class SQLiteStore: @unchecked Sendable {
             query("SELECT cid, ch, body, thread FROM outbox WHERE ws=? ORDER BY created_at", [ws]) { s in
                 out.append(OutboxItem(cid: self.text(s, 0), ws: ws, ch: self.text(s, 1),
                                       body: self.text(s, 2), thread: self.textOpt(s, 3)))
+            }
+        }
+        return out
+    }
+
+    // MARK: - drafts
+
+    public func saveDraft(_ ws: String, ch: String, body: String) {
+        q.sync {
+            if body.isEmpty {
+                run("DELETE FROM drafts WHERE ws=? AND ch=?", [ws, ch])
+            } else {
+                run("""
+                INSERT INTO drafts(ws, ch, body, updated_at) VALUES(?,?,?,?)
+                ON CONFLICT(ws, ch) DO UPDATE SET body=excluded.body, updated_at=excluded.updated_at
+                """, [ws, ch, body, Int64(Date().timeIntervalSince1970 * 1000)])
+            }
+        }
+    }
+
+    public func loadDraft(_ ws: String, ch: String) -> String? {
+        var out: String?
+        q.sync {
+            query("SELECT body FROM drafts WHERE ws=? AND ch=?", [ws, ch]) { s in
+                out = self.text(s, 0)
             }
         }
         return out

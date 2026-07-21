@@ -114,6 +114,105 @@ func runStore() {
     try? FileManager.default.removeItem(atPath: dir)
 }
 
+// MARK: send-state mapping through loadMessages
+
+func runSendState() {
+    let dir = NSTemporaryDirectory() + "txoko-test-\(UUID().uuidString)"
+    defer { try? FileManager.default.removeItem(atPath: dir) }
+    guard let store = try? SQLiteStore(path: dir + "/cache.db") else {
+        check("state: open", false); return
+    }
+    let ws = "WS1"
+    store.upsertMessage(ws, Message(id: "CID1", ch: "C1", seq: 1, author: "U1", body: "hi", at: 100),
+                        state: .sending, cid: "CID1")
+    check("state: sending surfaces in loadMessages",
+          store.loadMessages(ws, ch: "C1").first?.state == .sending)
+
+    store.markFailed(ws, cid: "CID1")
+    check("state: markFailed → .failed",
+          store.loadMessages(ws, ch: "C1").first?.state == .failed)
+
+    store.markSending(ws, cid: "CID1")
+    check("state: markSending (retry) → .sending",
+          store.loadMessages(ws, ch: "C1").first?.state == .sending)
+
+    store.resolveAck(ws, cid: "CID1", id: "M1", seq: 1, at: 150)
+    let acked = store.loadMessages(ws, ch: "C1").first
+    check("state: ack → .synced with server id", acked?.state == .synced && acked?.id == "M1")
+
+    // Server-delivered messages default to synced.
+    store.upsertMessages(ws, [Message(id: "M2", ch: "C1", seq: 2, author: "U2", body: "yo", at: 200)])
+    check("state: server messages synced",
+          store.loadMessages(ws, ch: "C1").first { $0.id == "M2" }?.state == .synced)
+}
+
+// MARK: drafts
+
+func runDrafts() {
+    let dir = NSTemporaryDirectory() + "txoko-test-\(UUID().uuidString)"
+    defer { try? FileManager.default.removeItem(atPath: dir) }
+    guard let store = try? SQLiteStore(path: dir + "/cache.db") else {
+        check("drafts: open", false); return
+    }
+    let ws = "WS1"
+    check("drafts: empty by default", store.loadDraft(ws, ch: "C1") == nil)
+    store.saveDraft(ws, ch: "C1", body: "half a thought")
+    store.saveDraft(ws, ch: "C2", body: "other channel")
+    check("drafts: round-trip", store.loadDraft(ws, ch: "C1") == "half a thought")
+    check("drafts: per-channel isolation", store.loadDraft(ws, ch: "C2") == "other channel")
+    store.saveDraft(ws, ch: "C1", body: "revised")
+    check("drafts: overwrite", store.loadDraft(ws, ch: "C1") == "revised")
+    store.saveDraft(ws, ch: "C1", body: "")
+    check("drafts: empty body clears", store.loadDraft(ws, ch: "C1") == nil)
+    check("drafts: clear leaves others", store.loadDraft(ws, ch: "C2") == "other channel")
+}
+
+// MARK: emoji recents (frecency table, "emoji:" keys)
+
+func runEmojiRecents() {
+    let dir = NSTemporaryDirectory() + "txoko-test-\(UUID().uuidString)"
+    defer { try? FileManager.default.removeItem(atPath: dir) }
+    guard let store = try? SQLiteStore(path: dir + "/cache.db") else {
+        check("emoji: open", false); return
+    }
+    store.bumpFrecency("emoji:🔥"); store.bumpFrecency("emoji:🔥"); store.bumpFrecency("emoji:🔥")
+    store.bumpFrecency("emoji:👍")
+    store.bumpFrecency("ch:C1") // non-emoji key must not pollute recents
+    let scores = store.frecencyScores().filter { $0.key.hasPrefix("emoji:") }
+    let ordered = scores.sorted { $0.value > $1.value }.map { String($0.key.dropFirst(6)) }
+    check("emoji: only emoji keys", scores.count == 2)
+    check("emoji: frecency ranks 🔥 first", ordered.first == "🔥")
+}
+
+// MARK: composer autocomplete tokens
+
+func runComposing() {
+    func tok(_ text: String, _ cursor: Int? = nil) -> Composing.Token? {
+        Composing.activeToken(in: text, cursor: cursor)
+    }
+    check("compose: bare @ opens", tok("@") == .init(kind: .mention, query: "", start: 0))
+    check("compose: @prefix", tok("hey @an") == .init(kind: .mention, query: "an", start: 4))
+    check("compose: uppercase query lowercased", tok("@An")?.query == "an")
+    check("compose: #channel", tok("see #release-p") == .init(kind: .channel, query: "release-p", start: 4))
+    check("compose: no token after space", tok("hey @ana ") == nil)
+    check("compose: email is not a mention", tok("mail me@example") == nil)
+    check("compose: mid-word # is literal", tok("c#") == nil)
+    check("compose: cursor mid-text", tok("hi @an there", 6) == .init(kind: .mention, query: "an", start: 3))
+    check("compose: plain text", tok("just words") == nil)
+
+    if let t = tok("hey @an") {
+        let (text, cursor) = Composing.accept(t, with: "ana", in: "hey @an")
+        check("compose: accept replaces token", text == "hey @ana ")
+        check("compose: accept cursor after space", cursor == 9)
+    } else { check("compose: accept replaces token", false) }
+
+    if let t = tok("hi @an there", 6) {
+        let (text, cursor) = Composing.accept(t, with: "andoni", in: "hi @an there", cursor: 6)
+        check("compose: mid-text accept keeps suffix", text == "hi @andoni  there")
+        check("compose: mid-text cursor", cursor == 11)
+    } else { check("compose: mid-text accept keeps suffix", false) }
+}
+
 // MARK: frames
 
 func runFrames() {
@@ -138,6 +237,10 @@ func runFrames() {
 runVectors()
 runULID()
 runStore()
+runSendState()
+runDrafts()
+runEmojiRecents()
+runComposing()
 runFrames()
 
 print("\n\(passed) passed, \(failed) failed")

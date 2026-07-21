@@ -81,7 +81,9 @@ public final class WorkspaceClient: @unchecked Sendable {
 
     public func retry(cid: String) {
         for item in store.pendingOutbox(wsId) where item.cid == cid {
+            store.markSending(wsId, cid: item.cid)
             wsc.send(.msg(cid: item.cid, ch: item.ch, body: item.body, thread: item.thread))
+            onChange?(.messages(ch: item.ch))
         }
     }
 
@@ -249,8 +251,12 @@ public final class WorkspaceClient: @unchecked Sendable {
     }
 
     private func drainOutbox() {
+        var touched = Set<String>()
         for item in store.pendingOutbox(wsId) {
+            store.markSending(wsId, cid: item.cid)
             wsc.send(.msg(cid: item.cid, ch: item.ch, body: item.body, thread: item.thread))
+            touched.insert(item.ch)
         }
+        for ch in touched { onChange?(.messages(ch: ch)) }
     }
 }

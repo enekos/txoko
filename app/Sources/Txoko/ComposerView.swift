@@ -5,7 +5,13 @@ struct ComposerView: View {
     @Environment(AppModel.self) private var model
     @State private var draft = ""
     @State private var editDraft = ""
+    @State private var selection: TextSelection?
+    @State private var acIndex = 0
+    @State private var acDismissedAt: Int?   // token start the user Esc'd away
+    @State private var draftKey: DraftKey?
     @FocusState private var focused: Bool
+
+    private struct DraftKey: Equatable { var ws: String; var ch: String }
 
     private var editingMessage: Message? {
         guard let id = model.editingMessageId, let ch = model.activeChannelId else { return nil }
@@ -15,11 +21,14 @@ struct ComposerView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
             if let line = model.activeChannelId.flatMap({ model.typersLine($0) }) {
-                Text(line)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .padding(.horizontal, 16)
-                    .transition(.opacity)
+                HStack(spacing: 6) {
+                    TypingDots()
+                    Text(line)
+                }
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .padding(.horizontal, 16)
+                .transition(.opacity)
             }
 
             if editingMessage != nil {
@@ -51,10 +60,13 @@ struct ComposerView: View {
             .padding(.bottom, 10)
             .padding(.top, 2)
         }
+        .frame(maxWidth: Theme.contentMaxWidth + 24)
+        .frame(maxWidth: .infinity)
         .animation(.easeOut(duration: 0.15), value: model.editingMessageId)
-        .onChange(of: model.activeChannelId) { _, _ in
-            draft = ""
+        .onChange(of: model.activeChannelId) { _, ch in
+            switchDraft(to: ch)
             model.editingMessageId = nil
+            resetAutocomplete()
             focused = true
         }
         .onChange(of: model.editingMessageId) { _, id in
@@ -62,8 +74,21 @@ struct ComposerView: View {
                 editDraft = m.body
                 focused = true
             }
+            resetAutocomplete()
         }
-        .onAppear { focused = true }
+        .onChange(of: currentText.wrappedValue) { _, _ in
+            acIndex = 0
+            if let d = acDismissedAt, activeToken?.start != d { acDismissedAt = nil }
+        }
+        // Debounced persistence so unsent text survives an app restart.
+        .task(id: draft) {
+            try? await Task.sleep(nanoseconds: 500_000_000)
+            if let k = draftKey { model.store.saveDraft(k.ws, ch: k.ch, body: draft) }
+        }
+        .onAppear {
+            switchDraft(to: model.activeChannelId)
+            focused = true
+        }
     }
 
     private var currentText: Binding<String> {
@@ -92,7 +117,7 @@ struct ComposerView: View {
                     .padding(.vertical, 8)
                     .allowsHitTesting(false)
             }
-            TextEditor(text: currentText)
+            TextEditor(text: currentText, selection: $selection)
                 .font(.body)
                 .scrollContentBackground(.hidden)
                 .padding(.horizontal, 7)
@@ -102,14 +127,32 @@ struct ComposerView: View {
                 .focused($focused)
                 .onKeyPress(.return, phases: .down) { press in
                     if press.modifiers.contains(.shift) { return .ignored }
+                    if let s = selectedSuggestion { accept(s); return .handled }
                     submit()
                     return .handled
                 }
+                .onKeyPress(.tab, phases: .down) { _ in
+                    if let s = selectedSuggestion { accept(s); return .handled }
+                    return .ignored
+                }
                 .onKeyPress(.escape) {
+                    if let t = activeToken, !suggestions.isEmpty {
+                        acDismissedAt = t.start
+                        return .handled
+                    }
                     if editingMessage != nil { cancelEdit(); return .handled }
                     return .ignored
                 }
+                .onKeyPress(.downArrow, phases: .down) { _ in
+                    guard !suggestions.isEmpty else { return .ignored }
+                    acIndex = (acIndex + 1) % suggestions.count
+                    return .handled
+                }
                 .onKeyPress(.upArrow, phases: .down) { press in
+                    if !suggestions.isEmpty {
+                        acIndex = (acIndex - 1 + suggestions.count) % suggestions.count
+                        return .handled
+                    }
                     // ⌘↑ (or plain ↑ in an empty composer) edits your last message.
                     guard editingMessage == nil,
                           press.modifiers.contains(.command) || draft.isEmpty else { return .ignored }
@@ -125,7 +168,150 @@ struct ComposerView: View {
                               : focused ? Color.accentColor.opacity(0.5) : Color(nsColor: .separatorColor),
                               lineWidth: 1)
         )
+        .overlay(alignment: .topLeading) {
+            if !suggestions.isEmpty {
+                autocompletePopup
+                    // Sit the popup's bottom on the editor's top edge.
+                    .alignmentGuide(.top) { $0[.bottom] + 6 }
+            }
+        }
     }
+
+    // MARK: - autocomplete
+
+    private enum Suggestion: Identifiable {
+        case user(User)
+        case channel(Channel)
+        var id: String {
+            switch self {
+            case .user(let u): return "u:\(u.id)"
+            case .channel(let c): return "c:\(c.id)"
+            }
+        }
+    }
+
+    private var cursorOffset: Int? {
+        let text = currentText.wrappedValue
+        guard let sel = selection, case .selection(let r) = sel.indices, r.isEmpty,
+              r.lowerBound >= text.startIndex, r.lowerBound <= text.endIndex else { return nil }
+        return text.distance(from: text.startIndex, to: r.lowerBound)
+    }
+
+    private var activeToken: Composing.Token? {
+        Composing.activeToken(in: currentText.wrappedValue, cursor: cursorOffset)
+    }
+
+    private var suggestions: [Suggestion] {
+        guard let t = activeToken, acDismissedAt != t.start else { return [] }
+        let q = t.query
+        switch t.kind {
+        case .mention:
+            let me = model.you?.id
+            return model.users.values
+                .filter { $0.id != me }
+                .filter { q.isEmpty || $0.handle.hasPrefix(q) || $0.display_name.lowercased().contains(q) }
+                .sorted { a, b in
+                    let ap = a.handle.hasPrefix(q), bp = b.handle.hasPrefix(q)
+                    return ap == bp ? a.handle < b.handle : ap
+                }
+                .prefix(6).map(Suggestion.user)
+        case .channel:
+            return model.channels
+                .filter { $0.kind != .dm && ($0.member ?? false || $0.kind == .pub) }
+                .filter { q.isEmpty || $0.name.contains(q) }
+                .sorted { a, b in
+                    let ap = a.name.hasPrefix(q), bp = b.name.hasPrefix(q)
+                    return ap == bp ? a.name < b.name : ap
+                }
+                .prefix(6).map(Suggestion.channel)
+        }
+    }
+
+    private var selectedSuggestion: Suggestion? {
+        let list = suggestions
+        guard !list.isEmpty else { return nil }
+        return list[min(acIndex, list.count - 1)]
+    }
+
+    private var autocompletePopup: some View {
+        VStack(spacing: 1) {
+            ForEach(Array(suggestions.enumerated()), id: \.element.id) { idx, s in
+                Button {
+                    accept(s)
+                } label: {
+                    suggestionRow(s, selected: idx == min(acIndex, suggestions.count - 1))
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(5)
+        .frame(width: 320)
+        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 10))
+        .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(.quaternary))
+        .shadow(color: .black.opacity(0.18), radius: 10, y: 4)
+    }
+
+    private func suggestionRow(_ s: Suggestion, selected: Bool) -> some View {
+        HStack(spacing: 8) {
+            switch s {
+            case .user(let u):
+                Avatar(userId: u.id, name: u.display_name, size: 20)
+                Text(u.display_name).lineLimit(1)
+                Text("@\(u.handle)").font(.callout).foregroundStyle(.secondary).lineLimit(1)
+                Spacer(minLength: 0)
+                if model.presence.contains(u.id) {
+                    Circle().fill(.green).frame(width: 6, height: 6)
+                }
+            case .channel(let c):
+                Image(systemName: c.kind == .priv ? "lock" : "number")
+                    .frame(width: 20)
+                    .foregroundStyle(.secondary)
+                Text(c.name).lineLimit(1)
+                Spacer(minLength: 0)
+            }
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 5)
+        .background(selected ? Color.accentColor.opacity(0.18) : .clear,
+                    in: RoundedRectangle(cornerRadius: 6))
+        .contentShape(Rectangle())
+    }
+
+    private func accept(_ s: Suggestion) {
+        guard let t = activeToken else { return }
+        let value: String
+        switch s {
+        case .user(let u): value = u.handle
+        case .channel(let c): value = c.name
+        }
+        let text = currentText.wrappedValue
+        let (newText, newCursor) = Composing.accept(t, with: value, in: text, cursor: cursorOffset)
+        currentText.wrappedValue = newText
+        selection = TextSelection(insertionPoint:
+            newText.index(newText.startIndex, offsetBy: min(newCursor, newText.count)))
+        acIndex = 0
+    }
+
+    private func resetAutocomplete() {
+        acIndex = 0
+        acDismissedAt = nil
+    }
+
+    // MARK: - drafts
+
+    private func switchDraft(to ch: String?) {
+        if let k = draftKey { model.store.saveDraft(k.ws, ch: k.ch, body: draft) }
+        if let ch, let ws = model.activeWorkspaceId {
+            draftKey = DraftKey(ws: ws, ch: ch)
+            draft = model.store.loadDraft(ws, ch: ch) ?? ""
+        } else {
+            draftKey = nil
+            draft = ""
+        }
+        selection = nil   // indices from the previous channel's text are stale
+    }
+
+    // MARK: - submit
 
     private func myLastMessage() -> Message? {
         guard let ch = model.activeChannelId, let me = model.you?.id else { return nil }
@@ -149,6 +335,7 @@ struct ComposerView: View {
         guard !text.isEmpty else { return }
         model.send(text)
         draft = ""
+        if let k = draftKey { model.store.saveDraft(k.ws, ch: k.ch, body: "") }
     }
 
     private func cancelEdit() {

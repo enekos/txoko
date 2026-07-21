@@ -30,6 +30,15 @@ struct MainView: View {
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
             model.markVisibleRead()
         }
+        .background {
+            // ⌥⇧↓ mirrors the Go-menu ⌘⇧↓ (Slack muscle memory); invisible proxy
+            // so the menu doesn't list the same action twice.
+            Button("") { model.goNextUnread() }
+                .keyboardShortcut(.downArrow, modifiers: [.option, .shift])
+                .opacity(0)
+                .frame(width: 0, height: 0)
+                .accessibilityHidden(true)
+        }
     }
 
     @ToolbarContentBuilder

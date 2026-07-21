@@ -83,6 +83,20 @@ final class AppModel {
     var unreadChannels: [Channel] {
         channels.filter { ($0.member ?? false) && ($0.unread ?? 0) + ($0.mentions ?? 0) > 0 }
     }
+    /// Unread channels float to a sidebar "Unread" group. The active channel is
+    /// pinned in its home section so the row under the cursor never jumps.
+    var floatingUnread: [Channel] {
+        channels.filter {
+            ($0.member ?? false) && $0.id != activeChannelId
+                && ($0.unread ?? 0) + ($0.mentions ?? 0) > 0
+        }
+    }
+    /// Sidebar order: unread group, joined channels, then DMs (matches SidebarView).
+    var sidebarChannels: [Channel] {
+        let float = Set(floatingUnread.map(\.id))
+        let rest = channels.filter { ($0.member ?? false) && !float.contains($0.id) }
+        return floatingUnread + rest.filter { $0.kind != .dm } + rest.filter { $0.kind == .dm }
+    }
 
     func displayName(_ userId: String) -> String {
         users[userId]?.display_name ?? users[userId]?.handle ?? "unknown"
@@ -104,7 +118,7 @@ final class AppModel {
 
     // MARK: - auth / bootstrap
 
-    func devLogin(server: String, handle: String, displayName: String) async {
+    func devLogin(server: String, handle: String, displayName: String, secret: String? = nil) async {
         busy = true; defer { busy = false }
         onboardingError = nil
         guard let url = URL(string: server), url.scheme?.hasPrefix("http") == true else {
@@ -112,10 +126,11 @@ final class AppModel {
         }
         let api = API(base: url)
         do {
-            let r = try await api.devLogin(handle: handle, displayName: displayName)
+            let r = try await api.devLogin(handle: handle, displayName: displayName, secret: secret)
             let s = Session(serverURL: url, access: r.access, accessExp: r.accessExp,
                             refresh: r.refresh, user: r.user)
             store.saveSession(s)
+            UserDefaults.standard.set(url.absoluteString, forKey: "txoko.serverURL")
             session = s
             bootstrap(with: s)
         } catch {
@@ -230,9 +245,9 @@ final class AppModel {
         let cutoff = Date().addingTimeInterval(-5)
         let names = (typing[ch] ?? [:]).filter { $0.value > cutoff }.keys.map { displayName($0) }.sorted()
         guard !names.isEmpty else { return nil }
-        if names.count == 1 { return "\(names[0]) is typing…" }
-        if names.count == 2 { return "\(names[0]) and \(names[1]) are typing…" }
-        return "several people are typing…"
+        if names.count == 1 { return "\(names[0]) is typing" }
+        if names.count == 2 { return "\(names[0]) and \(names[1]) are typing" }
+        return "several people are typing"
     }
 
     private func reloadChannels() {
@@ -275,7 +290,21 @@ final class AppModel {
     func toggleReaction(_ m: Message, emoji: String) {
         guard let client = activeClient, let me = you?.id else { return }
         let has = m.reactions.contains { $0.user == me && $0.emoji == emoji }
+        if !has { store.bumpFrecency("emoji:\(emoji)") }
         client.react(id: m.id, ch: m.ch, emoji: emoji, on: !has)
+    }
+
+    /// Failed optimistic sends keep id == cid until the ack swaps them.
+    func retryMessage(_ m: Message) {
+        activeClient?.retry(cid: m.id)
+    }
+
+    func recentEmoji(limit: Int = 8) -> [String] {
+        store.frecencyScores()
+            .filter { $0.key.hasPrefix("emoji:") }
+            .sorted { $0.value > $1.value }
+            .prefix(limit)
+            .map { String($0.key.dropFirst("emoji:".count)) }
     }
 
     func composerTyping() {
@@ -301,6 +330,33 @@ final class AppModel {
         guard let ch = activeChannelId, let client = activeClient,
               let oldest = messages[ch]?.first?.seq, oldest > 1 else { return }
         await client.loadOlder(ch: ch, before: oldest)
+    }
+
+    // MARK: - keyboard navigation
+
+    func goChannel(offset: Int) {
+        let list = sidebarChannels
+        guard !list.isEmpty else { return }
+        let n = list.count
+        let idx = list.firstIndex { $0.id == activeChannelId } ?? 0
+        activeChannelId = list[((idx + offset) % n + n) % n].id
+    }
+
+    func goNextUnread() {
+        let unread = unreadChannels
+        guard !unread.isEmpty else { return }
+        if let current = activeChannelId,
+           let idx = unread.firstIndex(where: { $0.id == current }) {
+            activeChannelId = unread[(idx + 1) % unread.count].id
+        } else {
+            activeChannelId = unread[0].id
+        }
+    }
+
+    func jumpToChannel(_ n: Int) {
+        let list = sidebarChannels
+        guard list.indices.contains(n - 1) else { return }
+        activeChannelId = list[n - 1].id
     }
 
     // MARK: - channel management

@@ -3,6 +3,7 @@ import TxokoCore
 
 struct ChannelView: View {
     @Environment(AppModel.self) private var model
+    @State private var showMembers = false
 
     var body: some View {
         @Bindable var model = model
@@ -47,10 +48,18 @@ struct ChannelView: View {
                 }
                 Spacer()
                 let online = model.presence.count
-                Label("\(online)", systemImage: "person.2")
-                    .font(.callout)
-                    .foregroundStyle(.secondary)
-                    .help("\(online) online now")
+                Button {
+                    showMembers = true
+                } label: {
+                    Label("\(online)", systemImage: "person.2")
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                }
+                .buttonStyle(.plain)
+                .help("\(online) online now — click for members")
+                .popover(isPresented: $showMembers, arrowEdge: .bottom) {
+                    MemberListPopover()
+                }
             }
         }
         .padding(.horizontal, 14)
@@ -58,17 +67,84 @@ struct ChannelView: View {
     }
 }
 
+struct MemberListPopover: View {
+    @Environment(AppModel.self) private var model
+    @Environment(\.dismiss) private var dismiss
+
+    private var members: [User] {
+        model.users.values.sorted {
+            let a = model.presence.contains($0.id), b = model.presence.contains($1.id)
+            return a == b ? $0.handle < $1.handle : a
+        }
+    }
+
+    var body: some View {
+        ScrollView {
+            LazyVStack(alignment: .leading, spacing: 2) {
+                ForEach(members) { u in
+                    memberRow(u)
+                }
+            }
+            .padding(8)
+        }
+        .frame(width: 280)
+        .frame(maxHeight: 340)
+    }
+
+    private func memberRow(_ u: User) -> some View {
+        let online = model.presence.contains(u.id)
+        let isMe = u.id == model.you?.id
+        return HStack(spacing: 8) {
+            ZStack(alignment: .bottomTrailing) {
+                Avatar(userId: u.id, name: u.display_name, size: 24)
+                Circle()
+                    .fill(online ? .green : Color(nsColor: .quaternaryLabelColor))
+                    .frame(width: 7, height: 7)
+                    .overlay(Circle().strokeBorder(Color(nsColor: .windowBackgroundColor), lineWidth: 1.5))
+                    .offset(x: 2, y: 2)
+            }
+            Text(u.display_name + (isMe ? " (you)" : ""))
+                .lineLimit(1)
+            Text("@\(u.handle)")
+                .font(.callout)
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+            Spacer(minLength: 4)
+            if !isMe {
+                Button {
+                    dismiss()
+                    Task { await model.openDM(with: u) }
+                } label: {
+                    Image(systemName: "bubble.left")
+                        .foregroundStyle(Color.accentColor)
+                }
+                .buttonStyle(.borderless)
+                .help("Message \(u.display_name)")
+            }
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 5)
+    }
+}
+
 // MARK: - message list
 
 struct MessageListView: View {
     @Environment(AppModel.self) private var model
-    @State private var stickToBottom = true
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var atBottom = true
+    @State private var detachedAtSeq: Int64?   // last seq visible when the user scrolled away
     @State private var highlighted: String?
 
     private var timeline: [Message] {
         guard let ch = model.activeChannelId else { return [] }
         // Thread replies live in the thread pane, not the main timeline.
         return (model.messages[ch] ?? []).filter { $0.thread == nil }
+    }
+
+    private var newBelowCount: Int {
+        guard let since = detachedAtSeq, let me = model.you?.id else { return 0 }
+        return timeline.filter { $0.seq > since && $0.author != me && $0.deleted_at == nil }.count
     }
 
     var body: some View {
@@ -79,20 +155,36 @@ struct MessageListView: View {
                     rows
                     Color.clear.frame(height: 6).id("bottom-anchor")
                 }
-                .padding(.vertical, 6)
+                .padding(.vertical, 8)
+                .frame(maxWidth: Theme.contentMaxWidth, alignment: .leading)
+                .frame(maxWidth: .infinity)
                 .scrollTargetLayout()
             }
             .defaultScrollAnchor(.bottom)
+            .onScrollGeometryChange(for: Bool.self) { geo in
+                geo.contentOffset.y + geo.containerSize.height >= geo.contentSize.height - 60
+            } action: { _, isBottom in
+                atBottom = isBottom
+                if isBottom {
+                    detachedAtSeq = nil
+                } else if detachedAtSeq == nil {
+                    detachedAtSeq = timeline.last?.seq ?? 0
+                }
+            }
+            .overlay(alignment: .bottom) {
+                if newBelowCount > 0 {
+                    newMessagesPill(proxy)
+                }
+            }
             .onChange(of: timeline.last?.id) { _, _ in
-                if stickToBottom {
-                    withAnimation(.snappy(duration: 0.2)) {
-                        proxy.scrollTo("bottom-anchor", anchor: .bottom)
-                    }
+                // Follow the tail when pinned to the bottom, or on our own sends.
+                if atBottom || timeline.last?.author == model.you?.id {
+                    scrollToBottom(proxy)
                 }
             }
             .onChange(of: model.pendingScrollTo) { _, target in
                 guard let target else { return }
-                withAnimation(.snappy) { proxy.scrollTo(target, anchor: .center) }
+                withAnimation(reduceMotion ? nil : .snappy) { proxy.scrollTo(target, anchor: .center) }
                 highlighted = target
                 model.pendingScrollTo = nil
                 Task {
@@ -101,10 +193,39 @@ struct MessageListView: View {
                 }
             }
             .onChange(of: model.activeChannelId) { _, _ in
-                stickToBottom = true
+                atBottom = true
+                detachedAtSeq = nil
                 proxy.scrollTo("bottom-anchor", anchor: .bottom)
             }
         }
+    }
+
+    private func scrollToBottom(_ proxy: ScrollViewProxy) {
+        withAnimation(reduceMotion ? nil : .snappy(duration: 0.2)) {
+            proxy.scrollTo("bottom-anchor", anchor: .bottom)
+        }
+    }
+
+    private func newMessagesPill(_ proxy: ScrollViewProxy) -> some View {
+        Button {
+            scrollToBottom(proxy)
+            detachedAtSeq = nil
+            model.markVisibleRead()
+        } label: {
+            HStack(spacing: 5) {
+                Text("\(newBelowCount) new")
+                Image(systemName: "arrow.down")
+            }
+            .font(.callout.weight(.semibold))
+            .foregroundStyle(.white)
+            .padding(.horizontal, 12)
+            .padding(.vertical, 6)
+            .background(Color.accentColor, in: Capsule())
+            .shadow(color: .black.opacity(0.25), radius: 6, y: 2)
+        }
+        .buttonStyle(.plain)
+        .padding(.bottom, 10)
+        .transition(.move(edge: .bottom).combined(with: .opacity))
     }
 
     @ViewBuilder
@@ -242,7 +363,9 @@ struct MessageRow: View {
         .padding(.vertical, grouped ? 1.5 : 5)
         .background(rowBackground)
         .overlay(alignment: .topTrailing) {
-            if hovering, message.deleted_at == nil {
+            // Keep the strip alive while the reaction popover is open (the
+            // pointer leaves the row to reach it).
+            if hovering || showReactionPicker, message.deleted_at == nil {
                 HoverActions(message: message, inThread: inThread,
                              showReactionPicker: $showReactionPicker)
                     .offset(x: -12, y: -10)
@@ -260,23 +383,38 @@ struct MessageRow: View {
                 .font(.callout.italic())
                 .foregroundStyle(.tertiary)
         } else {
-            HStack(alignment: .firstTextBaseline, spacing: 6) {
-                RichText.render(message.body, myHandle: model.you?.handle)
-                    .textSelection(.enabled)
-                    .fixedSize(horizontal: false, vertical: true)
-                if message.edited_at != nil {
-                    Text("(edited)").font(.caption2).foregroundStyle(.tertiary)
-                }
+            HStack(alignment: .bottom, spacing: 6) {
+                MessageBody(text: message.body, myHandle: model.you?.handle,
+                            edited: message.edited_at != nil)
                 sendStateGlyph
             }
+            .opacity(message.state == .sending ? 0.65 : 1)
         }
     }
 
     @ViewBuilder
     private var sendStateGlyph: some View {
-        // Optimistic messages carry id == cid (26-char ULID also true of real ids,
-        // so rely on seq presence: pending sends sort after ack swaps them).
-        EmptyView()
+        switch message.state {
+        case .sending:
+            Image(systemName: "clock")
+                .font(.caption2)
+                .foregroundStyle(.tertiary)
+                .padding(.bottom, 3)
+                .help("Sending…")
+        case .failed:
+            Button {
+                model.retryMessage(message)
+            } label: {
+                Image(systemName: "exclamationmark.circle.fill")
+                    .font(.callout)
+                    .foregroundStyle(.red)
+            }
+            .buttonStyle(.plain)
+            .padding(.bottom, 2)
+            .help("Couldn't send — click to retry")
+        case .synced:
+            EmptyView()
+        }
     }
 
     @ViewBuilder
@@ -345,6 +483,18 @@ struct HoverActions: View {
                 Button(e) { model.toggleReaction(message, emoji: e) }
                     .font(.system(size: 13))
             }
+            Button {
+                showReactionPicker = true
+            } label: {
+                Image(systemName: "face.smiling")
+            }
+            .help("More reactions")
+            .popover(isPresented: $showReactionPicker, arrowEdge: .bottom) {
+                EmojiPickerView { e in
+                    model.toggleReaction(message, emoji: e)
+                    showReactionPicker = false
+                }
+            }
             if !inThread {
                 Button {
                     model.threadRootId = message.thread ?? message.id
@@ -368,6 +518,45 @@ struct HoverActions: View {
         .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 8))
         .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(.quaternary))
         .shadow(color: .black.opacity(0.12), radius: 3, y: 1)
+    }
+}
+
+/// Curated emoji grid + a frecency-persisted "frequently used" row.
+struct EmojiPickerView: View {
+    @Environment(AppModel.self) private var model
+    let onPick: (String) -> Void
+
+    private let columns = Array(repeating: GridItem(.fixed(30), spacing: 2), count: 8)
+
+    var body: some View {
+        let recents = model.recentEmoji()
+        VStack(alignment: .leading, spacing: 6) {
+            if !recents.isEmpty {
+                Text("Frequently used")
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                LazyVGrid(columns: columns, spacing: 2) {
+                    ForEach(recents, id: \.self) { e in emojiButton(e) }
+                }
+                Divider().padding(.vertical, 2)
+            }
+            LazyVGrid(columns: columns, spacing: 2) {
+                ForEach(Theme.emojiCatalog, id: \.self) { e in emojiButton(e) }
+            }
+        }
+        .padding(10)
+    }
+
+    private func emojiButton(_ e: String) -> some View {
+        Button {
+            onPick(e)
+        } label: {
+            Text(e)
+                .font(.system(size: 18))
+                .frame(width: 28, height: 28)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.borderless)
     }
 }
 

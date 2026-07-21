@@ -3,12 +3,15 @@ import TxokoCore
 
 struct OnboardingView: View {
     @Environment(AppModel.self) private var model
-    @State private var server = "http://127.0.0.1:8788"
+    @State private var server = UserDefaults.standard.string(forKey: "txoko.serverURL")
+        ?? "http://127.0.0.1:8788"
     @State private var handle = ""
     @State private var displayName = ""
+    @State private var instanceKey = ""
+    @State private var showAdvanced = false
     @FocusState private var focus: Field?
 
-    enum Field { case server, handle, name }
+    enum Field { case server, handle, name, key }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -33,6 +36,20 @@ struct OnboardingView: View {
                 TextField("Display name", text: $displayName, prompt: Text("Ana García"))
                     .focused($focus, equals: .name)
                     .onSubmit { submit() }
+
+                DisclosureGroup("Advanced", isExpanded: $showAdvanced) {
+                    VStack(alignment: .leading, spacing: 4) {
+                        TextField("Instance key", text: $instanceKey, prompt: Text("optional"))
+                            .focused($focus, equals: .key)
+                            .onSubmit { submit() }
+                        Text("Only needed when the server gates dev sign-in with a shared key.")
+                            .font(.caption)
+                            .foregroundStyle(.tertiary)
+                    }
+                    .padding(.top, 6)
+                }
+                .font(.callout)
+                .foregroundStyle(.secondary)
 
                 if let err = model.onboardingError {
                     Text(err)
@@ -69,7 +86,11 @@ struct OnboardingView: View {
 
     private func submit() {
         guard handle.count >= 2, !displayName.isEmpty else { return }
-        Task { await model.devLogin(server: server, handle: handle, displayName: displayName) }
+        let key = instanceKey.trimmingCharacters(in: .whitespaces)
+        Task {
+            await model.devLogin(server: server, handle: handle, displayName: displayName,
+                                 secret: key.isEmpty ? nil : key)
+        }
     }
 }
 

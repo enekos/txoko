@@ -75,9 +75,10 @@ public final class API: @unchecked Sendable {
         public var refresh: String
     }
 
-    public func devLogin(handle: String, displayName: String) async throws -> AuthResult {
-        let o = try await request("POST", "/auth/dev",
-                                  body: ["handle": handle, "display_name": displayName], auth: false)
+    public func devLogin(handle: String, displayName: String, secret: String? = nil) async throws -> AuthResult {
+        var body: [String: Any] = ["handle": handle, "display_name": displayName]
+        if let secret, !secret.isEmpty { body["secret"] = secret }
+        let o = try await request("POST", "/auth/dev", body: body, auth: false)
         return AuthResult(user: try decode(o["user"], as: User.self),
                           access: o["access"] as? String ?? "",
                           accessExp: (o["access_exp"] as? NSNumber)?.int64Value ?? 0,

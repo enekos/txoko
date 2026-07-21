@@ -64,6 +64,8 @@ public struct Message: Codable, Hashable, Identifiable, Sendable {
     public var deleted_at: Int64?
     public var reactions: [Reaction]
     public var mentions: [String]
+    /// Local-only delivery state (not in CodingKeys — never crosses the wire).
+    public var state: SendState = .synced
 
     public init(id: String, ch: String, seq: Int64, author: String, kind: String = "text",
                 body: String, thread: String? = nil, at: Int64,

@@ -4,11 +4,14 @@ import TxokoCore
 struct SidebarView: View {
     @Environment(AppModel.self) private var model
 
+    private var floating: [Channel] { model.floatingUnread }
     private var joinedChannels: [Channel] {
-        model.channels.filter { $0.kind != .dm && ($0.member ?? false) }
+        let float = Set(floating.map(\.id))
+        return model.channels.filter { $0.kind != .dm && ($0.member ?? false) && !float.contains($0.id) }
     }
     private var dms: [Channel] {
-        model.channels.filter { $0.kind == .dm && ($0.member ?? false) }
+        let float = Set(floating.map(\.id))
+        return model.channels.filter { $0.kind == .dm && ($0.member ?? false) && !float.contains($0.id) }
     }
 
     var body: some View {
@@ -17,6 +20,18 @@ struct SidebarView: View {
             Section {
                 workspaceHeader
                     .listRowInsets(EdgeInsets(top: 4, leading: 8, bottom: 8, trailing: 8))
+            }
+
+            if !floating.isEmpty {
+                Section("Unread") {
+                    ForEach(floating) { ch in
+                        if ch.kind == .dm {
+                            DMRow(channel: ch).tag(ch.id)
+                        } else {
+                            ChannelRow(channel: ch).tag(ch.id)
+                        }
+                    }
+                }
             }
 
             Section("Channels") {
