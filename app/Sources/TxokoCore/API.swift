@@ -98,6 +98,83 @@ public final class API: @unchecked Sendable {
                 try decode(o["workspaces"], as: [Workspace].self))
     }
 
+    // MARK: - profile
+
+    public func updateProfile(displayName: String? = nil, bio: String? = nil) async throws -> User {
+        var body: [String: Any] = [:]
+        if let displayName { body["display_name"] = displayName }
+        if let bio { body["bio"] = bio }
+        let o = try await request("PATCH", "/me", body: body)
+        return try decode(o["user"], as: User.self)
+    }
+
+    public func uploadAvatar(_ data: Data, contentType: String) async throws -> User {
+        let (obj, status) = try await raw("PUT", "/me/avatar", body: data, contentType: contentType)
+        guard (200..<300).contains(status) else { throw apiError(status, obj) }
+        let parsed = (try? JSONSerialization.jsonObject(with: obj)) as? [String: Any] ?? [:]
+        return try decode(parsed["user"], as: User.self)
+    }
+
+    public func deleteAvatar() async throws -> User {
+        let o = try await request("DELETE", "/me/avatar")
+        return try decode(o["user"], as: User.self)
+    }
+
+    /// Fetch avatar bytes. Returns nil on 404 (no avatar).
+    public func fetchAvatar(userId: String) async throws -> (data: Data, etag: String)? {
+        let (data, status, resp) = try await rawGET("/users/\(userId)/avatar")
+        if status == 404 { return nil }
+        guard status == 200 else { throw apiError(status, data) }
+        return (data, resp?.value(forHTTPHeaderField: "ETag") ?? "")
+    }
+
+    // MARK: - raw transport (non-JSON bodies/responses)
+
+    private func authedRequest(_ method: String, _ path: String) throws -> URLRequest {
+        guard let url = URL(string: base.absoluteString.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+                            + "/api/v1" + path) else {
+            throw APIError(status: 0, code: "bad_url", message: path)
+        }
+        var req = URLRequest(url: url)
+        req.httpMethod = method
+        if let access { req.setValue("Bearer \(access)", forHTTPHeaderField: "Authorization") }
+        return req
+    }
+
+    private func raw(_ method: String, _ path: String, body: Data, contentType: String,
+                     retried: Bool = false) async throws -> (Data, Int) {
+        var req = try authedRequest(method, path)
+        req.httpBody = body
+        req.setValue(contentType, forHTTPHeaderField: "Content-Type")
+        let (data, resp) = try await session.data(for: req)
+        let status = (resp as? HTTPURLResponse)?.statusCode ?? 0
+        if status == 401, !retried, let refresh = onAuthExpired, let newAccess = await refresh() {
+            access = newAccess
+            return try await raw(method, path, body: body, contentType: contentType, retried: true)
+        }
+        return (data, status)
+    }
+
+    private func rawGET(_ path: String, retried: Bool = false) async throws -> (Data, Int, HTTPURLResponse?) {
+        let req = try authedRequest("GET", path)
+        let (data, resp) = try await session.data(for: req)
+        let http = resp as? HTTPURLResponse
+        let status = http?.statusCode ?? 0
+        if status == 401, !retried, let refresh = onAuthExpired, let newAccess = await refresh() {
+            access = newAccess
+            return try await rawGET(path, retried: true)
+        }
+        return (data, status, http)
+    }
+
+    private func apiError(_ status: Int, _ data: Data) -> APIError {
+        let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+        let err = obj?["error"] as? [String: Any]
+        return APIError(status: status,
+                        code: (err?["code"] as? String) ?? "http_\(status)",
+                        message: (err?["message"] as? String) ?? "request failed")
+    }
+
     // MARK: - workspaces
 
     public func createWorkspace(name: String, slug: String) async throws -> Workspace {

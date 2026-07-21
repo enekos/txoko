@@ -29,8 +29,16 @@ struct ChannelView: View {
             if let ch = model.activeChannel {
                 if ch.kind == .dm {
                     let peer = model.dmPeer(ch)
-                    Avatar(userId: peer?.id ?? "?", name: peer?.display_name ?? "?", size: 24)
-                    Text(peer?.display_name ?? "direct message").font(.headline)
+                    if let peer {
+                        ProfileTrigger(user: peer) {
+                            HStack(spacing: 8) {
+                                Avatar(userId: peer.id, name: peer.display_name, size: 24)
+                                Text(peer.display_name).font(.headline)
+                            }
+                        }
+                    } else {
+                        Text("direct message").font(.headline)
+                    }
                     if let peer, model.presence.contains(peer.id) {
                         Text("● online").font(.caption).foregroundStyle(.green)
                     }
@@ -95,20 +103,25 @@ struct MemberListPopover: View {
         let online = model.presence.contains(u.id)
         let isMe = u.id == model.you?.id
         return HStack(spacing: 8) {
-            ZStack(alignment: .bottomTrailing) {
-                Avatar(userId: u.id, name: u.display_name, size: 24)
-                Circle()
-                    .fill(online ? .green : Color(nsColor: .quaternaryLabelColor))
-                    .frame(width: 7, height: 7)
-                    .overlay(Circle().strokeBorder(Color(nsColor: .windowBackgroundColor), lineWidth: 1.5))
-                    .offset(x: 2, y: 2)
+            ProfileTrigger(user: u) {
+                HStack(spacing: 8) {
+                    ZStack(alignment: .bottomTrailing) {
+                        Avatar(userId: u.id, name: u.display_name, size: 24)
+                        Circle()
+                            .fill(online ? .green : Color(nsColor: .quaternaryLabelColor))
+                            .frame(width: 7, height: 7)
+                            .overlay(Circle().strokeBorder(Color(nsColor: .windowBackgroundColor), lineWidth: 1.5))
+                            .offset(x: 2, y: 2)
+                    }
+                    Text(u.display_name + (isMe ? " (you)" : ""))
+                        .lineLimit(1)
+                    if u.isBot { BotBadge() }
+                    Text("@\(u.handle)")
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
             }
-            Text(u.display_name + (isMe ? " (you)" : ""))
-                .lineLimit(1)
-            Text("@\(u.handle)")
-                .font(.callout)
-                .foregroundStyle(.secondary)
-                .lineLimit(1)
             Spacer(minLength: 4)
             if !isMe {
                 Button {
@@ -334,8 +347,15 @@ struct MessageRow: View {
                     .frame(width: 36, alignment: .trailing)
                     .opacity(hovering ? 1 : 0)
             } else {
-                Avatar(userId: message.author, name: model.displayName(message.author), size: 34)
+                if let author = model.users[message.author] {
+                    ProfileTrigger(user: author) {
+                        Avatar(userId: message.author, name: author.display_name, size: 34)
+                    }
                     .padding(.top, 2)
+                } else {
+                    Avatar(userId: message.author, name: model.displayName(message.author), size: 34)
+                        .padding(.top, 2)
+                }
             }
 
             VStack(alignment: .leading, spacing: 2) {

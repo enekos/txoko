@@ -4,8 +4,29 @@ public struct User: Codable, Hashable, Identifiable, Sendable {
     public var id: String
     public var handle: String
     public var display_name: String
-    public init(id: String, handle: String, display_name: String) {
+    public var bio: String
+    /// Avatar etag; nil = no picture. Fetch bytes via `GET /users/:id/avatar`.
+    public var avatar: String?
+    /// "user" | "bot" (webhook identities).
+    public var kind: String
+
+    public var isBot: Bool { kind == "bot" }
+
+    public init(id: String, handle: String, display_name: String,
+                bio: String = "", avatar: String? = nil, kind: String = "user") {
         self.id = id; self.handle = handle; self.display_name = display_name
+        self.bio = bio; self.avatar = avatar; self.kind = kind
+    }
+
+    enum CodingKeys: String, CodingKey { case id, handle, display_name, bio, avatar, kind }
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        handle = try c.decode(String.self, forKey: .handle)
+        display_name = try c.decode(String.self, forKey: .display_name)
+        bio = try c.decodeIfPresent(String.self, forKey: .bio) ?? ""
+        avatar = try c.decodeIfPresent(String.self, forKey: .avatar)
+        kind = try c.decodeIfPresent(String.self, forKey: .kind) ?? "user"
     }
 }
 

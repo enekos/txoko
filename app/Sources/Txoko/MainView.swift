@@ -24,6 +24,7 @@ struct MainView: View {
         .overlay { catchUpOverlay }
         .overlay(alignment: .bottom) { toastView }
         .sheet(isPresented: $model.showNewChannel) { NewChannelSheet() }
+        .sheet(isPresented: $model.showProfileEditor) { ProfileEditorSheet() }
         .sheet(isPresented: $model.showInvite) { InviteSheet() }
         .sheet(isPresented: $model.showJoinBrowser) { JoinBrowserSheet() }
         .sheet(isPresented: $model.searchOpen) { SearchSheet() }

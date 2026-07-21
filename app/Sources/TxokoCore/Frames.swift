@@ -49,6 +49,7 @@ public enum ServerEvent: Sendable {
     case channelNew(Channel)
     case memberJoin(user: User, channel: String)
     case memberLeave(userId: String, channel: String)
+    case memberUpdate(user: User)
     case cursor(ch: String, seq: Int64)
 
     static func decode(_ ev: [String: Any]) -> ServerEvent? {
@@ -86,6 +87,11 @@ public enum ServerEvent: Sendable {
         case "member.leave":
             guard let uid = ev["user_id"] as? String, let ch = ev["channel"] as? String else { return nil }
             return .memberLeave(userId: uid, channel: ch)
+        case "member.update":
+            guard let d = ev["user"], JSONSerialization.isValidJSONObject(d),
+                  let data = try? JSONSerialization.data(withJSONObject: d),
+                  let u = try? JSONDecoder().decode(User.self, from: data) else { return nil }
+            return .memberUpdate(user: u)
         case "cursor":
             guard let ch = ev["ch"] as? String, let seq = ev["seq"] as? NSNumber else { return nil }
             return .cursor(ch: ch, seq: seq.int64Value)

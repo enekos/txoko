@@ -27,7 +27,16 @@ appropriate HTTP status. Auth = `Authorization: Bearer <access-token>` unless no
 | POST | `/auth/logout` | `{refresh}` | `{ok:true}` — revokes the session family |
 | GET | `/me` | — | `{user, workspaces: [{id, slug, name, role}]}` |
 
-`user` = `{id, handle, display_name}`.
+`user` = `{id, handle, display_name, bio, kind, avatar}` — `kind` is `user` \| `bot` (webhook
+identities); `avatar` is a content etag (nil = no picture), bytes via `GET /users/:id/avatar`.
+
+### Profile
+| Method | Path | Body | → |
+|---|---|---|---|
+| PATCH | `/me` | `{display_name?, bio?}` | `{user}` — display ≤ 80 chars, bio ≤ 400; fans out `member.update` to every workspace DO |
+| PUT | `/me/avatar` | raw image bytes | `{user}` — `Content-Type` image/png\|jpeg\|webp, ≤ 128 KiB (client downscales to 256²); stored in D1, etag = content hash |
+| DELETE | `/me/avatar` | — | `{user}` |
+| GET | `/users/:id/avatar` | — | image bytes, `ETag` + `Cache-Control: immutable`; 304 on `If-None-Match`; 404 if none |
 
 Access token format (opaque to clients, documented for the two server components):
 `t1.<b64url(payload-json)>.<b64url(ed25519-sig)>`, payload `{sub, dev, iat, exp}` (seconds).
@@ -112,6 +121,7 @@ One socket = one workspace. The client opens one socket per workspace it display
 {k:"channel.new",  channel}                // broadcast to all (public) / members (private, dm)
 {k:"member.join",  user, channel: ch_id}   // user = full user object
 {k:"member.leave", user_id, channel: ch_id}
+{k:"member.update", user}                  // profile changed; ch:"" seq:0 (workspace-scoped)
 {k:"cursor",       ch, seq}                // OWN cursor from another device; same-user sockets only
 ```
 Every `ev` frame carries the channel's `seq` at/after the event (persistent events on

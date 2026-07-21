@@ -37,6 +37,11 @@ export async function sha256hex(input: string): Promise<string> {
   return [...new Uint8Array(d)].map((b) => b.toString(16).padStart(2, "0")).join("");
 }
 
+export async function sha256hexBytes(input: ArrayBuffer): Promise<string> {
+  const d = await crypto.subtle.digest("SHA-256", input);
+  return [...new Uint8Array(d)].map((b) => b.toString(16).padStart(2, "0")).join("");
+}
+
 export function randomToken(bytes = 32): string {
   const b = new Uint8Array(bytes);
   crypto.getRandomValues(b);
