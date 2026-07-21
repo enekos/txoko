@@ -68,6 +68,12 @@ final class AppModel {
         let dir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("txoko")
         store = try! SQLiteStore(path: dir.appendingPathComponent("cache.db").path)
+        NotificationManager.shared.onOpen = { [weak self] ws, ch, msg in
+            guard let self else { return }
+            if self.activeWorkspaceId != ws { self.activeWorkspaceId = ws }
+            self.activeChannelId = ch
+            if !msg.isEmpty { self.pendingScrollTo = msg }
+        }
         if let s = store.loadSession() {
             session = s
             bootstrap(with: s)
@@ -240,7 +246,47 @@ final class AppModel {
             }
         case let .sendFailed(_, code):
             toast = code == "rate_limited" ? "Slow down — rate limited" : "Send failed (\(code))"
+        case .incoming(let m):
+            maybeNotify(wsId: wsId, m)
         }
+    }
+
+    // MARK: - notifications
+
+    func notifyPref(_ channel: Channel) -> String {
+        guard let wsId = activeWorkspaceId else { return NotificationPolicy.defaultPref(for: channel.kind) }
+        return store.notifyPref(wsId, ch: channel.id)
+            ?? NotificationPolicy.defaultPref(for: channel.kind)
+    }
+
+    func setNotifyPref(_ channel: Channel, _ pref: String) {
+        guard let wsId = activeWorkspaceId else { return }
+        store.setNotifyPref(wsId, ch: channel.id, notify: pref)
+        prefsVersion += 1
+    }
+    /// Bumped on pref writes so sidebar mute badges refresh (prefs live in SQLite).
+    private(set) var prefsVersion = 0
+
+    private func maybeNotify(wsId: String, _ m: Message) {
+        guard let meId = you?.id else { return }
+        // The message may belong to a background workspace — resolve from the store.
+        let channel = (wsId == activeWorkspaceId ? channels : store.loadChannels(wsId))
+            .first { $0.id == m.ch }
+        guard let channel else { return }
+        let inFocus = NSApp.isActive && wsId == activeWorkspaceId && m.ch == activeChannelId
+        let pref = store.notifyPref(wsId, ch: m.ch)
+        guard NotificationPolicy.shouldNotify(message: m, meId: meId, channelKind: channel.kind,
+                                              pref: pref, channelInFocus: inFocus) else { return }
+
+        let author = wsId == activeWorkspaceId
+            ? displayName(m.author)
+            : (store.loadUsers(wsId).first { $0.id == m.author }?.display_name ?? "someone")
+        let subtitle: String? = channel.kind == .dm ? nil : "#\(channel.name)"
+        var body = TxokoText.plainText(m.body)
+        if m.thread != nil { body = "↳ " + body }
+        if body.count > 180 { body = String(body.prefix(179)) + "…" }
+        NotificationManager.shared.post(id: m.id, title: author, subtitle: subtitle,
+                                        body: body, ws: wsId, ch: m.ch)
     }
 
     private func pruneTyping(_ ch: String) {
@@ -327,6 +373,7 @@ final class AppModel {
 
     func markVisibleRead() {
         guard let ch = activeChannel, let client = activeClient else { return }
+        NotificationManager.shared.clear(ch: ch.id)
         let latest = max(ch.latest_seq ?? 0, messages[ch.id]?.last?.seq ?? 0)
         guard latest > (ch.last_read_seq ?? 0) || (ch.unread ?? 0) > 0 || (ch.mentions ?? 0) > 0 else { return }
         client.markRead(ch: ch.id, seq: latest)

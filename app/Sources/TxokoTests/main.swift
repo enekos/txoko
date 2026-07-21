@@ -232,6 +232,52 @@ func runFrames() {
 
     let unknown = #"{"t":"totally-new-frame"}"#.data(using: .utf8)!
     check("frames: unknown ignored", ServerFrame.decode(unknown) == nil)
+
+    let memberUpdate = #"{"t":"ev","ch":"","seq":0,"ev":{"k":"member.update","user":{"id":"U2","handle":"ana","display_name":"Ana","bio":"hi there","avatar":"abc123","kind":"user"}}}"#.data(using: .utf8)!
+    if case let .ev(_, _, .memberUpdate(u))? = ServerFrame.decode(memberUpdate) {
+        check("frames: member.update decode", u.id == "U2" && u.bio == "hi there" && u.avatar == "abc123")
+    } else { check("frames: member.update decode", false) }
+
+    // Old servers won't send bio/avatar/kind — User decoding must default them.
+    let bareUser = #"{"id":"U3","handle":"b","display_name":"B"}"#.data(using: .utf8)!
+    let u3 = try? JSONDecoder().decode(User.self, from: bareUser)
+    check("models: user decode defaults", u3?.bio == "" && u3?.avatar == nil && u3?.kind == "user")
+}
+
+// MARK: notification policy
+
+func runNotificationPolicy() {
+    func msg(author: String = "U2", mentions: [String] = [], kind: String = "text",
+             deleted: Int64? = nil, thread: String? = nil) -> Message {
+        Message(id: "M1", ch: "C1", seq: 1, author: author, kind: kind, body: "hey",
+                thread: thread, at: 1, deleted_at: deleted, mentions: mentions)
+    }
+    typealias P = NotificationPolicy
+    check("notify: own message never",
+          !P.shouldNotify(message: msg(author: "ME"), meId: "ME", channelKind: .pub, pref: nil, channelInFocus: false))
+    check("notify: dm default notifies",
+          P.shouldNotify(message: msg(), meId: "ME", channelKind: .dm, pref: nil, channelInFocus: false))
+    check("notify: channel default needs mention",
+          !P.shouldNotify(message: msg(), meId: "ME", channelKind: .pub, pref: nil, channelInFocus: false))
+    check("notify: channel default fires on mention",
+          P.shouldNotify(message: msg(mentions: ["ME"]), meId: "ME", channelKind: .pub, pref: nil, channelInFocus: false))
+    check("notify: pref all fires without mention",
+          P.shouldNotify(message: msg(), meId: "ME", channelKind: .pub, pref: "all", channelInFocus: false))
+    check("notify: mute silences even mentions",
+          !P.shouldNotify(message: msg(mentions: ["ME"]), meId: "ME", channelKind: .dm, pref: "mute", channelInFocus: false))
+    check("notify: in-focus channel suppressed",
+          !P.shouldNotify(message: msg(mentions: ["ME"]), meId: "ME", channelKind: .dm, pref: nil, channelInFocus: true))
+    check("notify: system messages silent",
+          !P.shouldNotify(message: msg(kind: "system"), meId: "ME", channelKind: .dm, pref: nil, channelInFocus: false))
+    check("notify: deleted silent",
+          !P.shouldNotify(message: msg(deleted: 5), meId: "ME", channelKind: .dm, pref: nil, channelInFocus: false))
+    check("notify: thread reply w/ mention fires",
+          P.shouldNotify(message: msg(mentions: ["ME"], thread: "ROOT"), meId: "ME", channelKind: .pub, pref: nil, channelInFocus: false))
+
+    check("plaintext: markers stripped",
+          TxokoText.plainText("*b* _i_ ~s~ `c` @ana #general") == "b i s c @ana #general")
+    check("plaintext: bullets and quotes",
+          TxokoText.plainText("> quoted\n- item") == "quoted\n• item")
 }
 
 runVectors()
@@ -242,6 +288,7 @@ runDrafts()
 runEmojiRecents()
 runComposing()
 runFrames()
+runNotificationPolicy()
 
 print("\n\(passed) passed, \(failed) failed")
 exit(failed == 0 ? 0 : 1)

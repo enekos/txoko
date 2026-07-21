@@ -125,6 +125,33 @@ struct SidebarView: View {
     }
 }
 
+/// Right-click notification routing for any sidebar channel row.
+struct NotifyPrefMenu: View {
+    @Environment(AppModel.self) private var model
+    let channel: Channel
+
+    var body: some View {
+        Menu("Notifications") {
+            prefButton("All messages", NotificationPolicy.prefAll)
+            prefButton("Mentions only", NotificationPolicy.prefMentions)
+            Divider()
+            prefButton("Mute", NotificationPolicy.prefMute)
+        }
+    }
+
+    private func prefButton(_ title: String, _ value: String) -> some View {
+        Button {
+            model.setNotifyPref(channel, value)
+        } label: {
+            if model.notifyPref(channel) == value {
+                Label(title, systemImage: "checkmark")
+            } else {
+                Text(title)
+            }
+        }
+    }
+}
+
 struct ChannelRow: View {
     @Environment(AppModel.self) private var model
     let channel: Channel
@@ -134,6 +161,7 @@ struct ChannelRow: View {
     private var hasActivity: Bool { unread + mentions > 0 }
 
     var body: some View {
+        let _ = model.prefsVersion // re-render on pref writes (prefs live in SQLite)
         HStack(spacing: 6) {
             Image(systemName: channel.kind == .priv ? "lock" : "number")
                 .font(.callout)
@@ -142,6 +170,11 @@ struct ChannelRow: View {
                 .font(.body.weight(hasActivity ? .semibold : .regular))
                 .foregroundStyle(.primary)
                 .lineLimit(1)
+            if model.notifyPref(channel) == NotificationPolicy.prefMute {
+                Image(systemName: "bell.slash")
+                    .font(.caption2)
+                    .foregroundStyle(.tertiary)
+            }
             Spacer(minLength: 4)
             if mentions > 0 {
                 Text("\(mentions)")
@@ -155,6 +188,7 @@ struct ChannelRow: View {
             }
         }
         .contentShape(Rectangle())
+        .contextMenu { NotifyPrefMenu(channel: channel) }
     }
 }
 
@@ -190,5 +224,6 @@ struct DMRow: View {
             }
         }
         .contentShape(Rectangle())
+        .contextMenu { NotifyPrefMenu(channel: channel) }
     }
 }

@@ -17,6 +17,9 @@ public final class WorkspaceClient: @unchecked Sendable {
         case typing(ch: String, user: String)
         case members
         case sendFailed(cid: String, code: String)
+        /// A live message.new from someone else (never replay/backfill) —
+        /// the notification trigger.
+        case incoming(Message)
     }
 
     public var onChange: ((Change) -> Void)?
@@ -134,7 +137,7 @@ public final class WorkspaceClient: @unchecked Sendable {
             for c in w.channels { knownMax[c.id] = max(knownMax[c.id] ?? 0, c.latest_seq ?? 0) }
             lock.unlock()
             for (ch, events) in w.missed {
-                for ev in events { applyEvent(ch: ch, seq: nil, ev) }
+                for ev in events { applyEvent(ch: ch, seq: nil, ev, live: false) }
             }
             // Missed replay may still have holes (e.g. long offline) — verify against latest_seq.
             for c in w.channels {
@@ -162,7 +165,7 @@ public final class WorkspaceClient: @unchecked Sendable {
             if case .messageNew = event, known > 0, seq > known + 1 {
                 backfill(ch: ch, after: known)
             }
-            applyEvent(ch: ch, seq: seq, event)
+            applyEvent(ch: ch, seq: seq, event, live: true)
 
         case let .typing(ch, user):
             if user != you.id { onChange?(.typing(ch: ch, user: user)) }
@@ -186,18 +189,14 @@ public final class WorkspaceClient: @unchecked Sendable {
         }
     }
 
-    private func applyEvent(ch: String, seq: Int64?, _ ev: ServerEvent) {
+    private func applyEvent(ch: String, seq: Int64?, _ ev: ServerEvent, live: Bool = true) {
         switch ev {
         case .messageNew(let m):
-            if m.author == you.id {
-                // Our own message echoed back (e.g. from another device or replay) — upsert is idempotent.
-                store.upsertMessage(wsId, m)
-            } else {
-                store.upsertMessage(wsId, m)
-            }
+            store.upsertMessage(wsId, m) // idempotent, incl. own echoes from other devices
             lock.lock(); knownMax[m.ch] = max(knownMax[m.ch] ?? 0, m.seq); lock.unlock()
             onChange?(.messages(ch: m.ch))
             onChange?(.channels)
+            if live, m.author != you.id { onChange?(.incoming(m)) }
         case let .messageEdit(id, body, editedAt):
             store.applyEdit(wsId, id: id, body: body, editedAt: editedAt)
             onChange?(.messages(ch: ch))
