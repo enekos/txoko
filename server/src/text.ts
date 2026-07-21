@@ -2,8 +2,11 @@
 // test can run it under plain node. Must stay in lockstep with the Swift
 // parser via shared/txoko-text-vectors.json.
 
-export type SegTag = "text" | "b" | "i" | "c" | "cb" | "a" | "m" | "ch";
+export type SegTag = "text" | "b" | "i" | "s" | "c" | "cb" | "a" | "m" | "ch" | "q" | "li";
 export interface Segment { s: SegTag; v: string }
+
+const EMPHASIS: Record<string, SegTag> = { "*": "b", "_": "i", "~": "s" };
+const ESCAPABLE = "*_~`\\@#>-";
 
 const isWordChar = (c: string) => /[\p{L}\p{N}_]/u.test(c);
 
@@ -24,8 +27,16 @@ export function parse(input: string): Segment[] {
     const c = chars[i];
 
     // Escapes
-    if (c === "\\" && i + 1 < chars.length && "*_`\\@#".includes(chars[i + 1])) {
+    if (c === "\\" && i + 1 < chars.length && ESCAPABLE.includes(chars[i + 1])) {
       text += chars[i + 1];
+      i += 2;
+      continue;
+    }
+
+    // Line markers: "> " quote, "- " bullet — only at line start.
+    if ((c === ">" || c === "-") && atLineStart(i) && chars[i + 1] === " ") {
+      flush();
+      segs.push({ s: c === ">" ? "q" : "li", v: c + " " });
       i += 2;
       continue;
     }
@@ -52,13 +63,13 @@ export function parse(input: string): Segment[] {
       }
     }
 
-    // Bold / italic
-    if (c === "*" || c === "_") {
+    // Bold / italic / strikethrough
+    if (c in EMPHASIS) {
       if (boundaryBefore(i) && i + 1 < chars.length && !/\s/.test(chars[i + 1])) {
         const close = findOnLine(chars, i + 1, c);
         if (close > i + 1 && !/\s/.test(chars[close - 1]) && boundaryAfter(close + 1)) {
           flush();
-          segs.push({ s: c === "*" ? "b" : "i", v: chars.slice(i + 1, close).join("") });
+          segs.push({ s: EMPHASIS[c], v: chars.slice(i + 1, close).join("") });
           i = close + 1;
           continue;
         }

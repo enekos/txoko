@@ -137,23 +137,31 @@ current max seq) — clients use `max(seq)` per channel for gap detection: if an
 
 ## 3. txoko-text (message body format)
 
-Seven constructs, nothing else. No HTML anywhere. Inline markers do not cross newlines.
+Ten constructs, nothing else. No HTML anywhere. Inline markers do not cross newlines.
 
 | Construct | Syntax | Notes |
 |---|---|---|
 | bold | `*text*` | non-empty, no leading/trailing space inside markers |
 | italic | `_text_` | same rules |
+| strikethrough | `~text~` | same rules |
 | code | `` `text` `` | no nesting; markers literal inside |
 | code block | ` ```\n...\n``` ` | may cross newlines; content verbatim |
 | link | `https://…` or `http://…` | auto-detected, ends at whitespace or `>`,`)` if it closes a preceding opener; trailing `.,;:!?` stripped |
 | mention | `@handle` | `[a-z0-9_]{2,32}`, boundary-delimited |
 | channel ref | `#channel-name` | `[a-z0-9][a-z0-9-]{0,63}`, boundary-delimited |
+| quote line | `> ` at line start | marker-only segment; rest of the line parses normally |
+| bullet line | `- ` at line start | marker-only segment; rest of the line parses normally |
 
-- Escape: `\*`, `\_`, `` \` ``, `\\`, `\@`, `\#` produce the literal character.
-- Unmatched markers are literal text. Bold/italic must open after a boundary (start/space/punct)
-  and close before one.
+- Escape: `\*`, `\_`, `\~`, `` \` ``, `\\`, `\@`, `\#`, `\>`, `\-` produce the literal character.
+- Unmatched markers are literal text. Bold/italic/strikethrough must open after a boundary
+  (start/space/punct) and close before one.
 - Inside `code` and code blocks, nothing else is parsed.
-- Parser output: ordered segments `[{s: "text"|"b"|"i"|"c"|"cb"|"a"|"m"|"ch", v: string}]`
+- Quote/bullet markers require the space (`>x`, `-x` are literal) and only exist at line start;
+  they emit `{s:"q"|"li", v:"> "|"- "}` with the literal marker as `v` (keeps losslessness) and
+  the rest of the line continues as ordinary segments. Consecutive marked lines group visually
+  client-side; there is no nesting.
+- Parser output: ordered segments
+  `[{s: "text"|"b"|"i"|"s"|"c"|"cb"|"a"|"m"|"ch"|"q"|"li", v: string}]`
   where `v` is the *content* (markers stripped; for `a` the URL; for `m` the handle without `@`;
   for `ch` the name without `#`). Concatenating the segments' source forms must reproduce the
   input (lossless).

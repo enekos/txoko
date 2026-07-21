@@ -1,11 +1,11 @@
 import Foundation
 
-/// txoko-text: the 7-construct message grammar (PROTOCOL.md §3).
+/// txoko-text: the 10-construct message grammar (PROTOCOL.md §3).
 /// Conformance is defined by shared/txoko-text-vectors.json — both the server's
 /// TypeScript parser and this one must pass every vector.
 public enum TxokoText {
     public enum Tag: String, Sendable {
-        case text, b, i, c, cb, a, m, ch
+        case text, b, i, s, c, cb, a, m, ch, q, li
     }
     public struct Segment: Equatable, Sendable {
         public var tag: Tag
@@ -33,8 +33,16 @@ public enum TxokoText {
             let c = chars[i]
 
             // Escapes
-            if c == "\\", i + 1 < chars.count, "*_`\\@#".contains(chars[i + 1]) {
+            if c == "\\", i + 1 < chars.count, "*_~`\\@#>-".contains(chars[i + 1]) {
                 text.append(chars[i + 1]); i += 2; continue
+            }
+
+            // Line markers: "> " quote, "- " bullet — only at line start.
+            if c == ">" || c == "-", atLineStart(i), i + 1 < chars.count, chars[i + 1] == " " {
+                flush()
+                segs.append(Segment(c == ">" ? .q : .li, String(c) + " "))
+                i += 2
+                continue
             }
 
             // Code block: ``` at line start, then \n, closed by \n``` at line end.
@@ -58,13 +66,13 @@ public enum TxokoText {
                 }
             }
 
-            // Bold / italic
-            if c == "*" || c == "_" {
+            // Bold / italic / strikethrough
+            if c == "*" || c == "_" || c == "~" {
                 if boundaryBefore(i), i + 1 < chars.count, !chars[i + 1].isWhitespace,
                    let close = findEmphasisClose(chars, from: i + 1, marker: c), close > i + 1,
                    !chars[close - 1].isWhitespace, boundaryAfterEmphasis(chars, close + 1) {
                     flush()
-                    segs.append(Segment(c == "*" ? .b : .i, String(chars[(i + 1)..<close])))
+                    segs.append(Segment(c == "*" ? .b : (c == "_" ? .i : .s), String(chars[(i + 1)..<close])))
                     i = close + 1
                     continue
                 }
@@ -117,6 +125,22 @@ public enum TxokoText {
         }
         flush()
         return segs
+    }
+
+    /// Human-readable plain text: markers stripped, mentions/channels keep
+    /// their sigils. Used for notification bodies and previews.
+    public static func plainText(_ input: String) -> String {
+        var out = ""
+        for seg in parse(input) {
+            switch seg.tag {
+            case .text, .b, .i, .s, .c, .cb, .a: out += seg.value
+            case .m: out += "@\(seg.value)"
+            case .ch: out += "#\(seg.value)"
+            case .q: break
+            case .li: out += "• "
+            }
+        }
+        return out
     }
 
     /// Mentioned handles, in order, deduplicated.
