@@ -14,14 +14,21 @@ VERSION="${1:-$(git -C "$ROOT" describe --tags --always 2>/dev/null | sed 's/^v/
 BUNDLE="$DIST/txoko.app"
 
 echo "==> building release binary (v$VERSION)"
-# ${ARCH_FLAGS[@]+…} guards empty-array expansion under bash 3.2 + set -u.
-ARCH_FLAGS=(--arch arm64 --arch x86_64)
-if ! swift build -c release --package-path "$APP_DIR" ${ARCH_FLAGS[@]+"${ARCH_FLAGS[@]}"} 2>/dev/null; then
-  echo "    universal build unavailable, falling back to host arch"
-  ARCH_FLAGS=()
+# The combined `--arch a --arch b` invocation fails under CommandLineTools-only
+# setups; per-arch builds + lipo work everywhere.
+BIN="$DIST/txoko-universal"
+mkdir -p "$DIST"
+if swift build -c release --package-path "$APP_DIR" --arch arm64 &&
+   swift build -c release --package-path "$APP_DIR" --arch x86_64; then
+  A="$(swift build -c release --package-path "$APP_DIR" --arch arm64 --show-bin-path)/txoko"
+  X="$(swift build -c release --package-path "$APP_DIR" --arch x86_64 --show-bin-path)/txoko"
+  lipo -create "$A" "$X" -output "$BIN"
+  echo "    universal: $(lipo -archs "$BIN")"
+else
+  echo "    per-arch build failed, falling back to host arch"
   swift build -c release --package-path "$APP_DIR"
+  BIN="$(swift build -c release --package-path "$APP_DIR" --show-bin-path)/txoko"
 fi
-BIN="$(swift build -c release --package-path "$APP_DIR" ${ARCH_FLAGS[@]+"${ARCH_FLAGS[@]}"} --show-bin-path)/txoko"
 
 echo "==> rendering icon"
 mkdir -p "$DIST"
