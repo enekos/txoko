@@ -84,12 +84,34 @@ async function audit(env: Env, actor: string, action: string, target: string | n
     .bind(ws, actor, action, target, now()).run();
 }
 
-async function bearer(env: Env, req: Request): Promise<Identity | null> {
+type AuthedIdentity = Identity & { via: "session" | "pat" };
+
+async function bearer(env: Env, req: Request): Promise<AuthedIdentity | null> {
   const h = req.headers.get("authorization");
   if (!h?.startsWith("Bearer ")) return null;
-  const claims = await verifyAccess(env.TXOKO_SIGNING_PUBLIC_JWK, h.slice(7));
+  const tok = h.slice(7);
+
+  // Personal access token (txk_…): full REST access, but cannot mint tokens.
+  if (tok.startsWith("txk_")) {
+    const row = await env.DB.prepare(
+      "SELECT id, user_id, revoked_at, last_used_at FROM api_tokens WHERE token_hash = ?")
+      .bind(await sha256hex(tok))
+      .first<{ id: string; user_id: string; revoked_at: number | null; last_used_at: number | null }>();
+    if (!row || row.revoked_at) return null;
+    const u = await loadUser(env, row.user_id);
+    if (!u) return null;
+    // last_used_at is coarse (1 h) to spare the D1 write quota.
+    if (!row.last_used_at || row.last_used_at < now() - 3600_000) {
+      await env.DB.prepare("UPDATE api_tokens SET last_used_at = ? WHERE id = ?")
+        .bind(now(), row.id).run();
+    }
+    return { ...u, via: "pat" };
+  }
+
+  const claims = await verifyAccess(env.TXOKO_SIGNING_PUBLIC_JWK, tok);
   if (!claims) return null;
-  return await loadUser(env, claims.sub);
+  const u = await loadUser(env, claims.sub);
+  return u ? { ...u, via: "session" } : null;
 }
 
 async function membership(env: Env, ws: string, userId: string): Promise<string | null> {
@@ -204,6 +226,41 @@ export default {
         return hub(env, seg[1]).fetch(req);
       }
 
+      // Incoming webhook ingest: Bearer whk_… (or {token} in the body), posts
+      // into the webhook's channel as its bot user. Public; per-IP limited.
+      if (seg[0] === "hooks" && seg.length === 2 && req.method === "POST") {
+        if (ipLimited(req, 60)) return err(429, "rate_limited", "too many requests");
+        const b = await body(req);
+        const auth = req.headers.get("authorization") ?? "";
+        const tok = auth.startsWith("Bearer ") ? auth.slice(7) : String(b.token ?? "");
+        if (!tok.startsWith("whk_")) return err(401, "unauthorized", "webhook token required");
+        const wh = await env.DB.prepare(
+          `SELECT id, workspace_id, channel_id, bot_user_id, token_hash, revoked_at
+           FROM webhooks WHERE id = ?`)
+          .bind(seg[1])
+          .first<{ id: string; workspace_id: string; channel_id: string; bot_user_id: string; token_hash: string; revoked_at: number | null }>();
+        if (!wh || wh.revoked_at || wh.token_hash !== await sha256hex(tok)) {
+          return err(401, "unauthorized", "unknown or revoked webhook");
+        }
+        const bot = await loadUser(env, wh.bot_user_id);
+        if (!bot) return err(500, "internal", "webhook bot user missing");
+        // Identity headers stay ASCII-safe (handle); the DO renders display
+        // names from its members mirror, not from these headers.
+        return hub(env, wh.workspace_id).fetch(new Request(`https://hub/ch/${wh.channel_id}/messages`, {
+          method: "POST",
+          headers: {
+            "X-Txoko-User": bot.id,
+            "X-Txoko-Handle": bot.handle,
+            "X-Txoko-Display": bot.handle,
+            "X-Txoko-Role": "bot",
+          },
+          body: JSON.stringify({
+            body: String(b.text ?? ""),
+            ...(typeof b.cid === "string" && b.cid ? { cid: b.cid } : {}),
+          }),
+        }));
+      }
+
       // ---- authenticated
       const me = await bearer(env, req);
       if (!me) return err(401, "unauthorized", "missing or invalid access token");
@@ -264,12 +321,14 @@ export default {
       if (seg[0] === "users" && seg.length === 3 && seg[2] === "avatar" && req.method === "GET") {
         const row = await env.DB.prepare(
           "SELECT avatar, avatar_type, avatar_etag FROM users WHERE id = ?")
-          .bind(seg[1]).first<{ avatar: ArrayBuffer | null; avatar_type: string | null; avatar_etag: string | null }>();
+          .bind(seg[1]).first<{ avatar: ArrayBuffer | number[] | null; avatar_type: string | null; avatar_etag: string | null }>();
         if (!row?.avatar || !row.avatar_etag) return err(404, "no_avatar", "user has no avatar");
         if (req.headers.get("if-none-match") === row.avatar_etag) {
           return new Response(null, { status: 304, headers: { etag: row.avatar_etag } });
         }
-        return new Response(row.avatar, {
+        // D1 surfaces BLOB columns as number[] — normalize to bytes.
+        const bytes = row.avatar instanceof ArrayBuffer ? row.avatar : new Uint8Array(row.avatar);
+        return new Response(bytes, {
           headers: {
             "content-type": row.avatar_type ?? "application/octet-stream",
             "etag": row.avatar_etag,
@@ -300,6 +359,35 @@ export default {
         if (!init.ok) return err(500, "hub_init_failed", "workspace hub init failed");
         await audit(env, me.id, "workspace.create", id, id);
         return json({ workspace: { id, slug, name, role: "owner" } });
+      }
+
+      // Personal access tokens — manageable only from an interactive session
+      // (a leaked PAT must not be able to mint or revoke tokens).
+      if (route === "/tokens" && req.method === "POST") {
+        if (me.via !== "session") return err(403, "forbidden", "session required to manage tokens");
+        const b = await body(req);
+        const name = String(b.name ?? "").trim().slice(0, 60) || "token";
+        const token = "txk_" + randomToken();
+        const id = ulid();
+        await env.DB.prepare(
+          "INSERT INTO api_tokens (id, user_id, name, token_hash, created_at) VALUES (?,?,?,?,?)")
+          .bind(id, me.id, name, await sha256hex(token), now()).run();
+        await audit(env, me.id, "token.create", id, null);
+        return json({ id, name, token }); // token shown exactly once
+      }
+      if (route === "/tokens" && req.method === "GET") {
+        const rows = await env.DB.prepare(
+          `SELECT id, name, created_at, last_used_at FROM api_tokens
+           WHERE user_id = ? AND revoked_at IS NULL ORDER BY created_at DESC`)
+          .bind(me.id).all();
+        return json({ tokens: rows.results });
+      }
+      if (seg[0] === "tokens" && seg.length === 2 && req.method === "DELETE") {
+        if (me.via !== "session") return err(403, "forbidden", "session required to manage tokens");
+        await env.DB.prepare("UPDATE api_tokens SET revoked_at = ? WHERE id = ? AND user_id = ?")
+          .bind(now(), seg[1], me.id).run();
+        await audit(env, me.id, "token.revoke", seg[1], null);
+        return json({ ok: true });
       }
 
       // /workspaces/:ws/invites
@@ -354,6 +442,65 @@ export default {
           // WebSocket upgrade: pass straight through; the DO authenticates hello itself.
           return hub(env, ws).fetch(req);
         }
+
+        // Incoming webhooks: each one is a bot user scoped to one channel.
+        if (rest === "/webhooks" && req.method === "POST") {
+          if (role !== "owner" && role !== "admin") return err(403, "forbidden", "admin or owner required");
+          if (me.via !== "session") return err(403, "forbidden", "session required to manage webhooks");
+          const b = await body(req);
+          const name = String(b.name ?? "").trim();
+          const channelId = String(b.channel_id ?? "");
+          if (!/^[\x20-\x7E]{1,40}$/.test(name)) {
+            return err(400, "bad_name", "name must be 1–40 printable ASCII characters");
+          }
+          if (!/^[A-Z0-9]{10,32}$/.test(channelId)) return err(400, "bad_channel", "channel_id required");
+          const botId = ulid();
+          let handle = "";
+          for (let i = 0; i < 5 && !handle; i++) {
+            const candidate = "bot_" + randomToken(8).toLowerCase().replace(/[^a-z0-9]/g, "").slice(0, 10);
+            if (candidate.length >= 8 &&
+                !(await env.DB.prepare("SELECT id FROM users WHERE handle = ?").bind(candidate).first())) {
+              handle = candidate;
+            }
+          }
+          if (!handle) return err(500, "internal", "could not allocate a bot handle");
+          await env.DB.batch([
+            env.DB.prepare("INSERT INTO users (id, handle, display_name, kind, created_at) VALUES (?,?,?,?,?)")
+              .bind(botId, handle, name, "bot", now()),
+            env.DB.prepare("INSERT INTO memberships (workspace_id, user_id, role, created_at) VALUES (?,?,?,?)")
+              .bind(ws, botId, "bot", now()),
+          ]);
+          const bot = (await loadUser(env, botId))!;
+          await hub(env, ws).fetch(new Request("https://hub/internal/member-add", {
+            method: "POST",
+            body: JSON.stringify({ user: userJSON(bot), role: "bot", general: false, channel: channelId }),
+          }));
+          const token = "whk_" + randomToken();
+          const id = ulid();
+          await env.DB.prepare(
+            `INSERT INTO webhooks (id, workspace_id, channel_id, bot_user_id, name, token_hash, created_by, created_at)
+             VALUES (?,?,?,?,?,?,?,?)`)
+            .bind(id, ws, channelId, botId, name, await sha256hex(token), me.id, now()).run();
+          await audit(env, me.id, "webhook.create", id, ws);
+          // token shown exactly once
+          return json({ webhook: { id, name, channel_id: channelId, bot: userJSON(bot), token, url: `/api/v1/hooks/${id}` } });
+        }
+        if (rest === "/webhooks" && req.method === "GET") {
+          const rows = await env.DB.prepare(
+            `SELECT id, name, channel_id, bot_user_id, created_by, created_at FROM webhooks
+             WHERE workspace_id = ? AND revoked_at IS NULL ORDER BY created_at DESC`)
+            .bind(ws).all();
+          return json({ webhooks: rows.results });
+        }
+        const whDel = rest.match(/^\/webhooks\/([A-Z0-9]+)$/);
+        if (whDel && req.method === "DELETE") {
+          if (role !== "owner" && role !== "admin") return err(403, "forbidden", "admin or owner required");
+          await env.DB.prepare("UPDATE webhooks SET revoked_at = ? WHERE id = ? AND workspace_id = ?")
+            .bind(now(), whDel[1], ws).run();
+          await audit(env, me.id, "webhook.revoke", whDel[1], ws);
+          return json({ ok: true });
+        }
+
         const allowed =
           (rest.startsWith("/ch/") && req.method === "GET") ||   // messages page
           (rest.startsWith("/ch/") && req.method === "POST") ||  // join/leave/members
