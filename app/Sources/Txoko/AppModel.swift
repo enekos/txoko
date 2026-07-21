@@ -1,0 +1,406 @@
+import Foundation
+import SwiftUI
+import Observation
+import TxokoCore
+
+@MainActor
+@Observable
+final class AppModel {
+    // MARK: - persistent core
+    let store: SQLiteStore
+    private(set) var api: API?
+    private var clients: [String: WorkspaceClient] = [:]
+
+    // MARK: - session
+    var session: Session?
+    var workspaces: [Workspace] = []
+    var activeWorkspaceId: String? {
+        didSet {
+            if let id = activeWorkspaceId {
+                UserDefaults.standard.set(id, forKey: "txoko.activeWs")
+                reloadChannels()
+                if activeChannelId == nil || !channels.contains(where: { $0.id == activeChannelId }) {
+                    activeChannelId = channels.first(where: { $0.member == true })?.id
+                }
+            }
+        }
+    }
+
+    // MARK: - workspace state (active workspace)
+    var channels: [Channel] = []
+    var users: [String: User] = [:]
+    var presence: Set<String> = []
+    var typing: [String: [String: Date]] = [:]   // ch → user → last typing
+    var connection: WSClient.State = .idle
+    var messages: [String: [Message]] = [:]      // ch → timeline (asc seq)
+
+    // MARK: - navigation & overlays
+    var activeChannelId: String? {
+        didSet {
+            if let ch = activeChannelId {
+                loadChannelIfNeeded(ch)
+                store.bumpFrecency("ch:\(ch)")
+                markVisibleRead()
+            }
+            threadRootId = nil
+        }
+    }
+    var threadRootId: String?
+    var showPalette = false
+    var showCatchUp = false
+    var showNewChannel = false
+    var showInvite = false
+    var showJoinBrowser = false
+    var searchQuery = ""
+    var searchResults: [API.SearchHit] = []
+    var searchOpen = false
+    var pendingScrollTo: String?      // message id to scroll+highlight after a jump
+    var editingMessageId: String?
+    var inviteCode: String?
+    var toast: String?
+
+    var onboardingError: String?
+    var busy = false
+
+    init() {
+        let dir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("txoko")
+        store = try! SQLiteStore(path: dir.appendingPathComponent("cache.db").path)
+        if let s = store.loadSession() {
+            session = s
+            bootstrap(with: s)
+        }
+    }
+
+    // MARK: - derived
+
+    var you: User? { session?.user }
+    var activeChannel: Channel? { channels.first { $0.id == activeChannelId } }
+    var activeClient: WorkspaceClient? { activeWorkspaceId.flatMap { clients[$0] } }
+    var activeWorkspace: Workspace? { workspaces.first { $0.id == activeWorkspaceId } }
+
+    var totalMentions: Int { channels.reduce(0) { $0 + ($1.mentions ?? 0) } }
+    var unreadChannels: [Channel] {
+        channels.filter { ($0.member ?? false) && ($0.unread ?? 0) + ($0.mentions ?? 0) > 0 }
+    }
+
+    func displayName(_ userId: String) -> String {
+        users[userId]?.display_name ?? users[userId]?.handle ?? "unknown"
+    }
+
+    func handle(_ userId: String) -> String { users[userId]?.handle ?? "unknown" }
+
+    /// For DM channels: the other participant.
+    func dmPeer(_ channel: Channel) -> User? {
+        guard channel.kind == .dm, let me = you?.id else { return nil }
+        let ids = channel.name.split(separator: ":").dropFirst().map(String.init)
+        return ids.first { $0 != me }.flatMap { users[$0] }
+    }
+
+    func channelTitle(_ channel: Channel) -> String {
+        if channel.kind == .dm { return dmPeer(channel)?.display_name ?? "direct message" }
+        return channel.name
+    }
+
+    // MARK: - auth / bootstrap
+
+    func devLogin(server: String, handle: String, displayName: String) async {
+        busy = true; defer { busy = false }
+        onboardingError = nil
+        guard let url = URL(string: server), url.scheme?.hasPrefix("http") == true else {
+            onboardingError = "Enter a valid server URL (http://…)"; return
+        }
+        let api = API(base: url)
+        do {
+            let r = try await api.devLogin(handle: handle, displayName: displayName)
+            let s = Session(serverURL: url, access: r.access, accessExp: r.accessExp,
+                            refresh: r.refresh, user: r.user)
+            store.saveSession(s)
+            session = s
+            bootstrap(with: s)
+        } catch {
+            onboardingError = error.localizedDescription
+        }
+    }
+
+    func logout() {
+        for (_, c) in clients { c.disconnect() }
+        clients = [:]
+        store.clearSession()
+        session = nil
+        workspaces = []
+        channels = []
+        messages = [:]
+        activeWorkspaceId = nil
+        activeChannelId = nil
+    }
+
+    private func bootstrap(with s: Session) {
+        let api = API(base: s.serverURL)
+        api.access = s.access
+        api.onAuthExpired = { [weak self] in await self?.refreshAccess() }
+        self.api = api
+
+        // Render from cache instantly…
+        workspaces = store.loadWorkspaces()
+        let saved = UserDefaults.standard.string(forKey: "txoko.activeWs")
+        activeWorkspaceId = workspaces.first { $0.id == saved }?.id ?? workspaces.first?.id
+
+        // …then reconcile from the network.
+        Task { await syncWorkspaces() }
+    }
+
+    private func refreshAccess() async -> String? {
+        guard let s = session, let api else { return nil }
+        guard let r = try? await api.refresh(s.refresh) else { return nil }
+        var ns = s
+        ns.access = r.access; ns.accessExp = r.accessExp; ns.refresh = r.refresh
+        session = ns
+        store.saveSession(ns)
+        return r.access
+    }
+
+    func syncWorkspaces() async {
+        guard let api else { return }
+        guard let me = try? await api.me() else { return }
+        store.upsertWorkspaces(me.workspaces)
+        workspaces = me.workspaces
+        if activeWorkspaceId == nil { activeWorkspaceId = workspaces.first?.id }
+        for w in workspaces { ensureClient(w.id) }
+    }
+
+    private func ensureClient(_ wsId: String) {
+        guard clients[wsId] == nil, let api, let you else { return }
+        let client = WorkspaceClient(wsId: wsId, store: store, api: api, you: you,
+                                     accessProvider: { [weak self] in
+            guard let self else { return "" }
+            let s = await MainActor.run { self.session }
+            guard let s else { return "" }
+            // Refresh proactively if the access token is within 60 s of expiry.
+            if Int64(Date().timeIntervalSince1970) > s.accessExp - 60 {
+                return await self.refreshAccess() ?? s.access
+            }
+            return s.access
+        })
+        client.onChange = { [weak self] change in
+            Task { @MainActor [weak self] in self?.apply(wsId: wsId, change) }
+        }
+        clients[wsId] = client
+        client.connect()
+    }
+
+    // MARK: - change application
+
+    private func apply(wsId: String, _ change: WorkspaceClient.Change) {
+        switch change {
+        case .connection(let s):
+            if wsId == activeWorkspaceId { connection = s }
+        case .channels, .members:
+            if wsId == activeWorkspaceId {
+                reloadChannels()
+                updateDockBadge()
+            }
+        case .messages(let ch):
+            guard wsId == activeWorkspaceId else { return }
+            if messages[ch] != nil || ch == activeChannelId {
+                messages[ch] = store.loadMessages(wsId, ch: ch)
+            }
+            if ch == activeChannelId, NSApp.isActive { markVisibleRead() }
+        case .presence(let p):
+            if wsId == activeWorkspaceId { presence = p }
+        case let .typing(ch, user):
+            guard wsId == activeWorkspaceId else { return }
+            typing[ch, default: [:]][user] = Date()
+            // prune after 5 s
+            Task { @MainActor [weak self] in
+                try? await Task.sleep(nanoseconds: 5_100_000_000)
+                self?.pruneTyping(ch)
+            }
+        case let .sendFailed(_, code):
+            toast = code == "rate_limited" ? "Slow down — rate limited" : "Send failed (\(code))"
+        }
+    }
+
+    private func pruneTyping(_ ch: String) {
+        let cutoff = Date().addingTimeInterval(-5)
+        typing[ch] = (typing[ch] ?? [:]).filter { $0.value > cutoff }
+    }
+
+    func typersLine(_ ch: String) -> String? {
+        let cutoff = Date().addingTimeInterval(-5)
+        let names = (typing[ch] ?? [:]).filter { $0.value > cutoff }.keys.map { displayName($0) }.sorted()
+        guard !names.isEmpty else { return nil }
+        if names.count == 1 { return "\(names[0]) is typing…" }
+        if names.count == 2 { return "\(names[0]) and \(names[1]) are typing…" }
+        return "several people are typing…"
+    }
+
+    private func reloadChannels() {
+        guard let wsId = activeWorkspaceId else { return }
+        channels = store.loadChannels(wsId)
+        users = Dictionary(uniqueKeysWithValues: store.loadUsers(wsId).map { ($0.id, $0) })
+    }
+
+    private func loadChannelIfNeeded(_ ch: String) {
+        guard let wsId = activeWorkspaceId else { return }
+        if messages[ch] == nil {
+            messages[ch] = store.loadMessages(wsId, ch: ch)
+        }
+    }
+
+    private func updateDockBadge() {
+        let n = totalMentions
+        NSApp.dockTile.badgeLabel = n > 0 ? "\(n)" : nil
+    }
+
+    // MARK: - actions
+
+    func send(_ body: String, thread: String? = nil) {
+        let trimmed = body.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, let ch = activeChannelId, let client = activeClient else { return }
+        client.sendMessage(ch: ch, body: trimmed, thread: thread)
+    }
+
+    func saveEdit(_ id: String, body: String) {
+        guard let ch = activeChannelId, let client = activeClient else { return }
+        client.edit(id: id, ch: ch, body: body)
+        editingMessageId = nil
+    }
+
+    func deleteMessage(_ m: Message) {
+        guard let client = activeClient else { return }
+        client.delete(id: m.id, ch: m.ch)
+    }
+
+    func toggleReaction(_ m: Message, emoji: String) {
+        guard let client = activeClient, let me = you?.id else { return }
+        let has = m.reactions.contains { $0.user == me && $0.emoji == emoji }
+        client.react(id: m.id, ch: m.ch, emoji: emoji, on: !has)
+    }
+
+    func composerTyping() {
+        guard let ch = activeChannelId, let client = activeClient else { return }
+        let key = "typing:\(ch)"
+        let now = Date().timeIntervalSince1970
+        if now - (lastTypingSent[key] ?? 0) >= 4 {
+            lastTypingSent[key] = now
+            client.typing(ch: ch)
+        }
+    }
+    @ObservationIgnored private var lastTypingSent: [String: Double] = [:]
+
+    func markVisibleRead() {
+        guard let ch = activeChannel, let client = activeClient else { return }
+        let latest = max(ch.latest_seq ?? 0, messages[ch.id]?.last?.seq ?? 0)
+        guard latest > (ch.last_read_seq ?? 0) || (ch.unread ?? 0) > 0 || (ch.mentions ?? 0) > 0 else { return }
+        client.markRead(ch: ch.id, seq: latest)
+        updateDockBadge()
+    }
+
+    func loadOlder() async {
+        guard let ch = activeChannelId, let client = activeClient,
+              let oldest = messages[ch]?.first?.seq, oldest > 1 else { return }
+        await client.loadOlder(ch: ch, before: oldest)
+    }
+
+    // MARK: - channel management
+
+    func createChannel(name: String, topic: String, isPrivate: Bool) async {
+        guard let api, let wsId = activeWorkspaceId else { return }
+        do {
+            let c = try await api.createChannel(ws: wsId, name: name,
+                                                topic: topic.isEmpty ? nil : topic,
+                                                kind: isPrivate ? .priv : .pub)
+            reloadChannels()
+            activeChannelId = c.id
+            showNewChannel = false
+        } catch {
+            toast = error.localizedDescription
+        }
+    }
+
+    func joinChannel(_ ch: Channel) async {
+        guard let api, let wsId = activeWorkspaceId else { return }
+        try? await api.joinChannel(ws: wsId, ch: ch.id)
+        reloadChannels()
+        activeChannelId = ch.id
+    }
+
+    func openDM(with user: User) async {
+        guard let api, let wsId = activeWorkspaceId else { return }
+        do {
+            let c = try await api.openDM(ws: wsId, userId: user.id)
+            reloadChannels()
+            activeChannelId = c.id
+        } catch {
+            toast = error.localizedDescription
+        }
+    }
+
+    func makeInvite() async {
+        guard let api, let wsId = activeWorkspaceId else { return }
+        inviteCode = try? await api.createInvite(ws: wsId)
+    }
+
+    func redeemInvite(_ code: String) async -> Bool {
+        guard let api else { return false }
+        do {
+            let w = try await api.redeemInvite(code: code.trimmingCharacters(in: .whitespaces))
+            await syncWorkspaces()
+            activeWorkspaceId = w.id
+            return true
+        } catch {
+            toast = error.localizedDescription
+            return false
+        }
+    }
+
+    func createWorkspace(name: String, slug: String) async -> Bool {
+        guard let api else { return false }
+        do {
+            let w = try await api.createWorkspace(name: name, slug: slug)
+            await syncWorkspaces()
+            activeWorkspaceId = w.id
+            return true
+        } catch {
+            onboardingError = error.localizedDescription
+            toast = error.localizedDescription
+            return false
+        }
+    }
+
+    // MARK: - search & jump
+
+    func runSearch() async {
+        guard let api, let wsId = activeWorkspaceId,
+              searchQuery.trimmingCharacters(in: .whitespaces).count >= 2 else {
+            searchResults = []; return
+        }
+        searchResults = (try? await api.search(ws: wsId, q: searchQuery)) ?? []
+    }
+
+    func jump(to hit: API.SearchHit) {
+        searchOpen = false
+        activeChannelId = hit.msg.ch
+        pendingScrollTo = hit.msg.id
+        Task {
+            guard let wsId = activeWorkspaceId, let client = activeClient else { return }
+            // Ensure the hit is inside the locally-cached window.
+            if !(messages[hit.msg.ch] ?? []).contains(where: { $0.id == hit.msg.id }) {
+                await client.loadOlder(ch: hit.msg.ch, before: hit.msg.seq + 1)
+                messages[hit.msg.ch] = store.loadMessages(wsId, ch: hit.msg.ch)
+            }
+        }
+    }
+
+    // MARK: - threads
+
+    func threadReplies(_ rootId: String) -> [Message] {
+        guard let ch = activeChannelId else { return [] }
+        return (messages[ch] ?? []).filter { $0.thread == rootId }
+    }
+
+    func replyCount(_ rootId: String, in ch: String) -> Int {
+        (messages[ch] ?? []).filter { $0.thread == rootId }.count
+    }
+}
