@@ -61,11 +61,15 @@ struct SidebarView: View {
                         }
                     }
                 } label: {
+                    // .borderlessButton flattens custom labels in dark mode
+                    // (template-tints the icon); plain button renders verbatim.
                     Label("New message", systemImage: "square.and.pencil")
                         .foregroundStyle(.secondary)
                         .font(.callout)
                 }
-                .menuStyle(.borderlessButton)
+                .menuStyle(.button)
+                .buttonStyle(.plain)
+                .menuIndicator(.hidden)
             }
         }
         .listStyle(.sidebar)
@@ -106,13 +110,17 @@ struct SidebarView: View {
                             .foregroundStyle(.white))
                 Text(model.activeWorkspace?.name ?? "txoko")
                     .font(.headline)
+                    .foregroundStyle(.primary)
                     .lineLimit(1)
                 Image(systemName: "chevron.down")
                     .font(.caption2.weight(.bold))
                     .foregroundStyle(.secondary)
             }
+            .contentShape(Rectangle())
         }
-        .menuStyle(.borderlessButton)
+        .menuStyle(.button)
+        .buttonStyle(.plain)
+        .menuIndicator(.hidden)
     }
 }
 
@@ -131,6 +139,7 @@ struct ChannelRow: View {
                 .foregroundStyle(hasActivity ? .primary : .secondary)
             Text(channel.name)
                 .font(.body.weight(hasActivity ? .semibold : .regular))
+                .foregroundStyle(.primary)
                 .lineLimit(1)
             Spacer(minLength: 4)
             if mentions > 0 {
@@ -166,6 +175,7 @@ struct DMRow: View {
                     .offset(x: 2, y: 2)
             }
             Text(peer?.display_name ?? "…")
+                .foregroundStyle(.primary)
                 .font(.body.weight(unread > 0 ? .semibold : .regular))
                 .lineLimit(1)
             Spacer(minLength: 4)

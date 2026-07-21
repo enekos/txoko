@@ -214,6 +214,11 @@ final class AppModel {
             if wsId == activeWorkspaceId {
                 reloadChannels()
                 updateDockBadge()
+                // Cold start on an empty cache: channels only exist after the
+                // first welcome — land the user in a channel, not an empty pane.
+                if activeChannelId == nil {
+                    activeChannelId = channels.first { $0.member == true && $0.kind != .dm }?.id
+                }
             }
         case .messages(let ch):
             guard wsId == activeWorkspaceId else { return }

@@ -4,15 +4,17 @@ import TxokoCore
 enum Theme {
     /// Deterministic avatar color from a user id.
     static func avatarColor(_ id: String) -> Color {
+        // Saturated mid-brightness: white initials stay readable and the tiles
+        // hold up on both light and dark window backgrounds.
         let palette: [Color] = [
-            Color(hue: 0.02, saturation: 0.62, brightness: 0.80),
-            Color(hue: 0.08, saturation: 0.68, brightness: 0.82),
-            Color(hue: 0.32, saturation: 0.52, brightness: 0.62),
-            Color(hue: 0.48, saturation: 0.58, brightness: 0.66),
-            Color(hue: 0.58, saturation: 0.60, brightness: 0.78),
-            Color(hue: 0.68, saturation: 0.52, brightness: 0.76),
-            Color(hue: 0.78, saturation: 0.50, brightness: 0.72),
-            Color(hue: 0.88, saturation: 0.55, brightness: 0.74),
+            Color(hue: 0.02, saturation: 0.72, brightness: 0.72),
+            Color(hue: 0.08, saturation: 0.78, brightness: 0.74),
+            Color(hue: 0.32, saturation: 0.62, brightness: 0.58),
+            Color(hue: 0.48, saturation: 0.68, brightness: 0.60),
+            Color(hue: 0.58, saturation: 0.70, brightness: 0.70),
+            Color(hue: 0.68, saturation: 0.62, brightness: 0.68),
+            Color(hue: 0.78, saturation: 0.60, brightness: 0.64),
+            Color(hue: 0.88, saturation: 0.65, brightness: 0.66),
         ]
         var h: UInt64 = 1469598103934665603
         for b in id.utf8 { h = (h ^ UInt64(b)) &* 1099511628211 }
