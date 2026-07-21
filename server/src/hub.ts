@@ -167,16 +167,19 @@ export class WorkspaceHub {
       }
 
       if (p === "/internal/member-add" && req.method === "POST") {
-        const b = (await req.json()) as { user: UserJSON; role: string; general?: boolean };
+        const b = (await req.json()) as { user: UserJSON; role: string; general?: boolean; channel?: string };
         this.upsertMember(b.user, b.role);
-        const joinGeneral = b.general !== false;
-        const general = joinGeneral ? this.one<{ id: string }>(`SELECT id FROM channels WHERE name = 'general'`) : null;
-        if (general) {
+        // Default destination is #general; webhook bots join their target channel instead.
+        const chId = b.channel
+          ?? (b.general !== false
+            ? this.one<{ id: string }>(`SELECT id FROM channels WHERE name = 'general'`)?.id
+            : undefined);
+        if (chId && this.one(`SELECT 1 FROM channels WHERE id = ?`, chId)) {
           this.sql.exec(`INSERT OR IGNORE INTO channel_members(channel_id, user_id, added_by, added_at) VALUES (?,?,?,?)`,
-            general.id, b.user.id, b.user.id, now());
-          this.broadcastToChannel(general.id, {
-            t: "ev", ch: general.id, seq: this.maxSeq(general.id),
-            ev: { k: "member.join", user: this.userObj(b.user.id), channel: general.id },
+            chId, b.user.id, b.user.id, now());
+          this.broadcastToChannel(chId, {
+            t: "ev", ch: chId, seq: this.maxSeq(chId),
+            ev: { k: "member.join", user: this.userObj(b.user.id), channel: chId },
           });
         }
         return json({ ok: true });
@@ -201,6 +204,17 @@ export class WorkspaceHub {
       // /ch/:id/messages
       const chMsg = p.match(/^\/ch\/([A-Z0-9]+)\/messages$/);
       if (chMsg && req.method === "GET") return this.restMessages(me.id, chMsg[1], url);
+      if (chMsg && req.method === "POST") {
+        const b = (await req.json()) as { body?: string; thread?: string; cid?: string };
+        const r = this.postMessage(me.id, chMsg[1], String(b.body ?? ""),
+          typeof b.thread === "string" ? b.thread : null,
+          typeof b.cid === "string" && b.cid ? b.cid : null);
+        if (!r.ok) {
+          const status = r.code === "rate_limited" ? 429 : r.code === "not_a_member" ? 403 : 400;
+          return err(status, r.code, r.message);
+        }
+        return json({ message: this.msgJSON(r.row, true) });
+      }
 
       if (p === "/search" && req.method === "GET") return this.restSearch(me.id, url.searchParams.get("q") ?? "");
 
@@ -362,37 +376,33 @@ export class WorkspaceHub {
 
   // ---------------------------------------------------------------- frames
 
-  private handleMsg(ws: WebSocket, att: Attachment, f: Record<string, unknown>) {
-    const cid = String(f.cid ?? "");
-    const ch = String(f.ch ?? "");
-    const body = String(f.body ?? "");
-    const thread = typeof f.thread === "string" ? f.thread : null;
-    if (!cid || !ch) { this.sendErr(ws, "bad_request", "cid and ch required", cid); return; }
-
-    // Idempotency first: a resent cid returns the original ack and must not
+  /// Shared insert path for WS `msg` frames and REST/webhook posts.
+  /// Broadcasts message.new to the channel (minus `except`).
+  private postMessage(uid: string, ch: string, body: string, thread: string | null,
+                      cid: string | null, except?: WebSocket):
+    { ok: true; row: MsgRow } | { ok: false; code: string; message: string } {
+    // Idempotency first: a resent cid returns the original row and must not
     // consume rate-limit budget (retries after flaky networks are the norm).
-    const existing = this.one<MsgRow>(`SELECT * FROM messages WHERE cid = ?`, cid);
-    if (existing) {
-      this.sendTo(ws, { t: "ack", cid, id: existing.id, ch: existing.channel_id, seq: existing.seq, at: existing.created_at });
-      return;
+    if (cid) {
+      const existing = this.one<MsgRow>(`SELECT * FROM messages WHERE cid = ?`, cid);
+      if (existing) return { ok: true, row: existing };
     }
-
-    if (!this.rateOk(`m/${att.uid}`, QUICK_LIMIT.msgs)) {
-      this.sendErr(ws, "rate_limited", "too many messages", cid); return;
+    if (!this.rateOk(`m/${uid}`, QUICK_LIMIT.msgs)) {
+      return { ok: false, code: "rate_limited", message: "too many messages" };
     }
     if (new TextEncoder().encode(body).length > MAX_BODY) {
-      this.sendErr(ws, "body_too_large", "message body over 8 KiB", cid); return;
+      return { ok: false, code: "body_too_large", message: "message body over 8 KiB" };
     }
-    if (!body.trim()) { this.sendErr(ws, "empty_body", "message body empty", cid); return; }
-    if (!this.isChannelMember(ch, att.uid!)) {
-      this.sendErr(ws, "not_a_member", "not a member of this channel", cid); return;
+    if (!body.trim()) return { ok: false, code: "empty_body", message: "message body empty" };
+    if (!this.isChannelMember(ch, uid)) {
+      return { ok: false, code: "not_a_member", message: "not a member of this channel" };
     }
 
     // Single level: replying to a reply re-roots onto the original root.
     let root: string | null = null;
     if (thread) {
       const target = this.one<MsgRow>(`SELECT * FROM messages WHERE id = ? AND channel_id = ?`, thread, ch);
-      if (!target) { this.sendErr(ws, "bad_thread", "thread root not found", cid); return; }
+      if (!target) return { ok: false, code: "bad_thread", message: "thread root not found" };
       root = target.thread_root ?? target.id;
     }
 
@@ -409,14 +419,25 @@ export class WorkspaceHub {
     this.sql.exec(
       `INSERT INTO messages(id, cid, channel_id, seq, author_id, kind, body, thread_root, mentions, created_at)
        VALUES (?,?,?,?,?,?,?,?,?,?)`,
-      id, cid, ch, seq, att.uid, "text", body, root, JSON.stringify(mentionIds), at);
+      id, cid, ch, seq, uid, "text", body, root, JSON.stringify(mentionIds), at);
     if (this.ftsAvailable) {
       try { this.sql.exec(`INSERT INTO messages_fts(id, body) VALUES (?,?)`, id, body); } catch { /* fts optional */ }
     }
 
-    this.sendTo(ws, { t: "ack", cid, id, ch, seq, at });
     const row = this.one<MsgRow>(`SELECT * FROM messages WHERE id = ?`, id)!;
-    this.broadcastToChannel(ch, { t: "ev", ch, seq, ev: { k: "message.new", msg: this.msgJSON(row) } }, ws);
+    this.broadcastToChannel(ch, { t: "ev", ch, seq, ev: { k: "message.new", msg: this.msgJSON(row) } }, except);
+    return { ok: true, row };
+  }
+
+  private handleMsg(ws: WebSocket, att: Attachment, f: Record<string, unknown>) {
+    const cid = String(f.cid ?? "");
+    const ch = String(f.ch ?? "");
+    const body = String(f.body ?? "");
+    const thread = typeof f.thread === "string" ? f.thread : null;
+    if (!cid || !ch) { this.sendErr(ws, "bad_request", "cid and ch required", cid); return; }
+    const r = this.postMessage(att.uid!, ch, body, thread, cid, ws);
+    if (!r.ok) { this.sendErr(ws, r.code, r.message, cid); return; }
+    this.sendTo(ws, { t: "ack", cid, id: r.row.id, ch: r.row.channel_id, seq: r.row.seq, at: r.row.created_at });
   }
 
   private handleEdit(ws: WebSocket, att: Attachment, f: Record<string, unknown>) {

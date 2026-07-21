@@ -54,6 +54,7 @@ TTL 15 min. Refresh: opaque 43-char b64url (256-bit); only its SHA-256 is stored
 |---|---|---|
 | GET | `/w/:ws/ws` | **WebSocket upgrade** (§2) |
 | GET | `/w/:ws/ch/:id/messages?before_seq=&after_seq=&limit=` | `{messages: [msg], has_more}` — `after_seq`: ascending gap-fill; `before_seq`: descending history; limit ≤ 200, default 50 |
+| POST | `/w/:ws/ch/:id/messages` `{body, thread?, cid?}` | `{message}` — REST send (scripts/PATs/webhooks); same validation, rate limits, idempotency, and broadcast as the WS `msg` frame |
 | GET | `/w/:ws/search?q=` | `{results: [{msg, channel_name, snippet}]}` — FTS5 (porter unicode61), bm25-ranked, caller-visible channels only, ≤ 50. Query grammar: free terms (prefix-matched) plus filters `from:@handle`, `in:#channel`, `has:link`, `before:`/`after:YYYY-MM-DD`; filters-only queries scan by recency. `snippet` is a body excerpt with `…` around matched terms (null without FTS) |
 | POST | `/w/:ws/channels` `{name, topic?, kind: "public"\|"private"}` | `{channel}` — creator auto-joined |
 | POST | `/w/:ws/ch/:id/join` | `{channel}` — public channels only |
@@ -67,6 +68,20 @@ Deleted messages keep `id/ch/seq` but have `body: ""`, `deleted_at` set, empty r
 all point at the root; replying to a reply re-roots).
 
 `channel` = `{id, name, topic, kind, created_at, archived_at?}`.
+
+### Integrations (see docs/API.md)
+| Method | Path | Body | → |
+|---|---|---|---|
+| POST | `/tokens` | `{name}` | `{id, name, token: "txk_…"}` — personal access token, shown once; session auth only |
+| GET | `/tokens` | — | `{tokens: [{id, name, created_at, last_used_at}]}` |
+| DELETE | `/tokens/:id` | — | `{ok:true}` — session auth only |
+| POST | `/w/:ws/webhooks` | `{channel_id, name}` | `{webhook: {id, token: "whk_…", url, bot}}` — admin/owner + session; creates a `kind:bot` user joined to that channel |
+| GET | `/w/:ws/webhooks` | — | `{webhooks: […]}` (no secrets) |
+| DELETE | `/w/:ws/webhooks/:id` | — | `{ok:true}` — admin/owner |
+| POST | `/hooks/:id` | `{text, cid?}` + `Bearer whk_…` (or `{token}`) | `{message}` — public ingest, posts as the bot |
+
+`txk_` tokens authenticate any REST route as the owning user (never WS `hello`,
+never token/webhook management). Secrets are stored as SHA-256 hashes only.
 
 ### Internal trust boundary
 The gate verifies the access token + D1 membership, then calls the DO via its binding with

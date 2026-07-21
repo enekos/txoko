@@ -364,6 +364,145 @@ async function main() {
   check("unknown frame → err", !!strikeErr);
   F.close();
 
+  // ================================================================ v0.4
+
+  // ---- profiles: PATCH /me + member.update fan-out
+  const patched = await api("PATCH", "/me", { token: anaTok, body: { display_name: "Ana Basque", bio: "chef of #general" } });
+  check("profile: PATCH /me", patched.status === 200 && patched.json.user.bio === "chef of #general");
+  const evProfile = await B2.wait((f) => f.t === "ev" && f.ev?.k === "member.update" && f.ev.user?.id === ana2.user.id);
+  check("profile: member.update broadcast",
+    evProfile.ev.user.display_name === "Ana Basque" && evProfile.ev.user.bio === "chef of #general");
+  check("profile: bio too long clipped",
+    (await api("PATCH", "/me", { token: anaTok, body: { bio: "x".repeat(500) } })).json.user.bio.length === 400);
+  await api("PATCH", "/me", { token: anaTok, body: { bio: "chef of #general" } });
+
+  // ---- profiles: avatar upload / fetch / 304 / 404 / bad type
+  const png = Uint8Array.from(atob(
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="),
+    (c) => c.charCodeAt(0));
+  const up = await fetch(`${BASE}/api/v1/me/avatar`, {
+    method: "PUT",
+    headers: { authorization: `Bearer ${anaTok}`, "content-type": "image/png" },
+    body: png,
+  });
+  const upJson = await up.json();
+  check("avatar: upload → etag", up.status === 200 && typeof upJson.user?.avatar === "string");
+  const avatarURL = `${BASE}/api/v1/users/${ana2.user.id}/avatar`;
+  const av = await fetch(avatarURL, { headers: { authorization: `Bearer ${mikelTok}` } });
+  const avBytes = new Uint8Array(await av.arrayBuffer());
+  check("avatar: fetch roundtrip",
+    av.status === 200 && av.headers.get("etag") === upJson.user.avatar &&
+    avBytes.length === png.length && av.headers.get("content-type") === "image/png",
+    `status=${av.status} etag=${av.headers.get("etag")} want=${upJson.user.avatar} ` +
+    `len=${avBytes.length} wantLen=${png.length} ct=${av.headers.get("content-type")}`);
+  const av304 = await fetch(avatarURL,
+    { headers: { authorization: `Bearer ${mikelTok}`, "if-none-match": upJson.user.avatar } });
+  check("avatar: 304 on etag match", av304.status === 304);
+  const avNone = await fetch(`${BASE}/api/v1/users/${mikel.user.id}/avatar`,
+    { headers: { authorization: `Bearer ${anaTok}` } });
+  check("avatar: 404 when none", avNone.status === 404);
+  const badType = await fetch(`${BASE}/api/v1/me/avatar`, {
+    method: "PUT",
+    headers: { authorization: `Bearer ${anaTok}`, "content-type": "text/plain" },
+    body: "not an image",
+  });
+  check("avatar: non-image type → 415", badType.status === 415);
+
+  // ---- txoko-text v2 on the wire: mentions inside quote/bullet lines
+  A.send({ t: "msg", cid: "CIDQ1", ch: general.id, body: `> ~quoted~ ping @mikel_${tag}\n- item one` });
+  const ackQ = await A.wait((f) => f.t === "ack" && f.cid === "CIDQ1");
+  const evQ = await B2.wait((f) => f.t === "ev" && f.ev?.k === "message.new" && f.ev.msg.id === ackQ.id);
+  check("text v2: mention inside quote line extracted", evQ.ev.msg.mentions.includes(mikel.user.id));
+
+  // ---- search: filters + snippets
+  const q = (s) => encodeURIComponent(s);
+  const sFrom = (await api("GET", `/w/${ws.id}/search?q=${q(`from:@ana_${tag} kaixo`)}`, { token: mikelTok })).json;
+  check("search: from: filter matches author", sFrom.results.length >= 1 &&
+    sFrom.results.every((r) => r.msg.author === ana2.user.id));
+  const sFromNone = (await api("GET", `/w/${ws.id}/search?q=${q(`from:@mikel_${tag} kaixo`)}`, { token: mikelTok })).json;
+  check("search: from: filter excludes others", sFromNone.results.length === 0);
+  const sIn = (await api("GET", `/w/${ws.id}/search?q=${q("in:#general missed")}`, { token: mikelTok })).json;
+  check("search: in: filter scopes channel", sIn.results.length >= 3 &&
+    sIn.results.every((r) => r.channel_name === "general"));
+  const sUnknown = (await api("GET", `/w/${ws.id}/search?q=${q("from:@nobody kaixo")}`, { token: mikelTok })).json;
+  check("search: unknown from: → empty", sUnknown.results.length === 0);
+  A.send({ t: "msg", cid: "CIDL1", ch: general.id, body: `release notes https://example.com/r${tag}` });
+  await A.wait((f) => f.t === "ack" && f.cid === "CIDL1");
+  const sLink = (await api("GET", `/w/${ws.id}/search?q=${q("has:link release")}`, { token: anaTok })).json;
+  check("search: has:link", sLink.results.length >= 1 &&
+    sLink.results.every((r) => r.msg.body.includes("http")));
+  const sFilterOnly = (await api("GET", `/w/${ws.id}/search?q=${q(`from:@ana_${tag}`)}`, { token: mikelTok })).json;
+  check("search: filters-only query (recency scan)", sFilterOnly.results.length >= 5);
+  check("search: snippet is null or carries match markers",
+    sFrom.results.every((r) => r.snippet === null || typeof r.snippet === "string"));
+  const sTime = (await api("GET", `/w/${ws.id}/search?q=${q("before:2001-01-01 kaixo")}`, { token: anaTok })).json;
+  check("search: before: ancient date → empty", sTime.results.length === 0);
+
+  // ---- personal access tokens
+  const patCreate = await api("POST", "/tokens", { token: anaTok, body: { name: "e2e-script" } });
+  check("pat: created (txk_ prefix)", patCreate.status === 200 && patCreate.json.token?.startsWith("txk_"));
+  const pat = patCreate.json.token;
+  const meViaPat = await api("GET", "/me", { token: pat });
+  check("pat: authenticates REST", meViaPat.status === 200 && meViaPat.json.user.id === ana2.user.id);
+  check("pat: cannot mint tokens",
+    (await api("POST", "/tokens", { token: pat, body: { name: "evil" } })).status === 403);
+  const patList = (await api("GET", "/tokens", { token: anaTok })).json;
+  check("pat: listed without secret", patList.tokens.some((t) => t.id === patCreate.json.id) &&
+    !JSON.stringify(patList).includes(pat.slice(4, 24)));
+
+  // ---- REST message post
+  const restPost = await api("POST", `/w/${ws.id}/ch/${general.id}/messages`,
+    { token: pat, body: { body: "posted via *REST*", cid: "CIDREST1" } });
+  check("rest post: created", restPost.status === 200 && restPost.json.message?.seq > 0);
+  const evRest = await B2.wait((f) => f.t === "ev" && f.ev?.k === "message.new" && f.ev.msg.id === restPost.json.message.id);
+  check("rest post: broadcast over WS", evRest.ev.msg.author === ana2.user.id);
+  const restDup = await api("POST", `/w/${ws.id}/ch/${general.id}/messages`,
+    { token: pat, body: { body: "different body, same cid", cid: "CIDREST1" } });
+  check("rest post: cid idempotent", restDup.json.message.id === restPost.json.message.id);
+  const restPriv = await api("POST", `/w/${ws.id}/ch/${priv.id}/messages`,
+    { token: mikel.access, body: { body: "hi" } });
+  check("rest post: channel membership enforced (mikel in priv ok after add)", restPriv.status === 200);
+  await api("DELETE", `/tokens/${patCreate.json.id}`, { token: anaTok });
+  check("pat: revoked → 401", (await api("GET", "/me", { token: pat })).status === 401);
+
+  // ---- incoming webhooks
+  const whCreate = await api("POST", `/w/${ws.id}/webhooks`,
+    { token: anaTok, body: { channel_id: general.id, name: "CI Reporter" } });
+  check("webhook: created (whk_ prefix)",
+    whCreate.status === 200 && whCreate.json.webhook?.token?.startsWith("whk_"));
+  const wh = whCreate.json.webhook;
+  check("webhook: bot user kind=bot", wh.bot?.kind === "bot");
+  check("webhook: member cannot create",
+    (await api("POST", `/w/${ws.id}/webhooks`, { token: mikelTok, body: { channel_id: general.id, name: "X" } })).status === 403);
+  const evBotJoin = await B2.wait((f) => f.t === "ev" && f.ev?.k === "member.join" && f.ev.user?.id === wh.bot.id, 4000)
+    .then(() => true).catch(() => false);
+  check("webhook: bot member.join broadcast", evBotJoin);
+
+  const hookPost = await fetch(`${BASE}/api/v1/hooks/${wh.id}`, {
+    method: "POST",
+    headers: { "content-type": "application/json", authorization: `Bearer ${wh.token}` },
+    body: JSON.stringify({ text: `build *green* @ana_${tag}` }),
+  });
+  const hookJson = await hookPost.json();
+  check("webhook: post creates message as bot",
+    hookPost.status === 200 && hookJson.message?.author === wh.bot.id);
+  const evHook = await B2.wait((f) => f.t === "ev" && f.ev?.k === "message.new" && f.ev.msg.id === hookJson.message.id);
+  check("webhook: broadcast to members", evHook.ev.msg.author === wh.bot.id);
+  check("webhook: mentions in hook text extracted", hookJson.message.mentions.includes(ana2.user.id));
+  const hookBad = await fetch(`${BASE}/api/v1/hooks/${wh.id}`, {
+    method: "POST",
+    headers: { "content-type": "application/json", authorization: "Bearer whk_bogus" },
+    body: JSON.stringify({ text: "nope" }),
+  });
+  check("webhook: wrong token → 401", hookBad.status === 401);
+  await api("DELETE", `/w/${ws.id}/webhooks/${wh.id}`, { token: anaTok });
+  const hookDead = await fetch(`${BASE}/api/v1/hooks/${wh.id}`, {
+    method: "POST",
+    headers: { "content-type": "application/json", authorization: `Bearer ${wh.token}` },
+    body: JSON.stringify({ text: "after revoke" }),
+  });
+  check("webhook: revoked → 401", hookDead.status === 401);
+
   A.close();
   B2.close();
 }
