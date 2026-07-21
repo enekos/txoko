@@ -1,5 +1,5 @@
 {
-  "_comment": "txoko-text conformance vectors. segments: [tag, content]; tags: text b i c cb a m ch. See PROTOCOL.md §3.",
+  "_comment": "txoko-text conformance vectors. segments: [tag, content]; tags: text b i s c cb a m ch q li. See PROTOCOL.md §3.",
   "vectors": [
     { "input": "hello world", "segments": [["text", "hello world"]] },
     { "input": "*bold* move", "segments": [["b", "bold"], ["text", " move"]] },
@@ -29,6 +29,23 @@
     { "input": "``", "segments": [["text", "``"]] },
     { "input": "*b*, punct closes", "segments": [["b", "b"], ["text", ", punct closes"]] },
     { "input": "```\nunclosed block", "segments": [["text", "```\nunclosed block"]] },
+    { "input": "~old~", "segments": [["s", "old"]] },
+    { "input": "a ~b~ c", "segments": [["text", "a "], ["s", "b"], ["text", " c"]] },
+    { "input": "not~strike~inside", "segments": [["text", "not~strike~inside"]] },
+    { "input": "~ not strike~", "segments": [["text", "~ not strike~"]] },
+    { "input": "\\~literal\\~", "segments": [["text", "~literal~"]] },
+    { "input": "`keep ~tilde~`", "segments": [["c", "keep ~tilde~"]] },
+    { "input": "~strike~ and *bold*", "segments": [["s", "strike"], ["text", " and "], ["b", "bold"]] },
+    { "input": "> quoted *bold*", "segments": [["q", "> "], ["text", "quoted "], ["b", "bold"]] },
+    { "input": "line1\n> quoted", "segments": [["text", "line1\n"], ["q", "> "], ["text", "quoted"]] },
+    { "input": ">no space", "segments": [["text", ">no space"]] },
+    { "input": "> q1\n> q2", "segments": [["q", "> "], ["text", "q1\n"], ["q", "> "], ["text", "q2"]] },
+    { "input": "- item one\n- item two", "segments": [["li", "- "], ["text", "item one\n"], ["li", "- "], ["text", "item two"]] },
+    { "input": "a - b", "segments": [["text", "a - b"]] },
+    { "input": "-x", "segments": [["text", "-x"]] },
+    { "input": "\\- not a bullet", "segments": [["text", "- not a bullet"]] },
+    { "input": "- has `code` inside", "segments": [["li", "- "], ["text", "has "], ["c", "code"], ["text", " inside"]] },
+    { "input": "> see https://x.io ok", "segments": [["q", "> "], ["text", "see "], ["a", "https://x.io"], ["text", " ok"]] },
     { "input": "", "segments": [] }
   ]
 }

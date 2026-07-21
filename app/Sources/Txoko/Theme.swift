@@ -104,6 +104,12 @@ enum RichText {
                 out = out + Text(seg.value).bold()
             case .i:
                 out = out + Text(seg.value).italic()
+            case .s:
+                out = out + Text(seg.value).strikethrough()
+            case .q:
+                out = out + Text("│ ").foregroundStyle(.tertiary)
+            case .li:
+                out = out + Text("• ").foregroundStyle(.secondary)
             case .c:
                 out = out + Text(seg.value)
                     .font(.system(.body, design: .monospaced))
@@ -131,44 +137,86 @@ enum RichText {
 }
 
 /// Segment-aware message body: inline runs concatenate into one Text; code
-/// blocks break out as full-width blocks stacked vertically.
+/// blocks, quotes, and bullet lists break out as their own stacked blocks.
 struct MessageBody: View {
     let text: String
     let myHandle: String?
     var edited = false
 
+    private struct Line {
+        var marker: TxokoText.Tag?          // .q or .li (nil = plain)
+        var segs: [TxokoText.Segment] = []
+        var isEmpty: Bool { marker == nil && segs.isEmpty }
+    }
+
     private enum Block {
-        case inline([TxokoText.Segment])
+        case inline([TxokoText.Segment])    // plain lines re-joined with \n
+        case quote([[TxokoText.Segment]])   // consecutive "> " lines
+        case bullets([[TxokoText.Segment]]) // consecutive "- " lines
         case code(String)
     }
 
+    /// Pass 1: parse → logical lines (marker + inline segments).
+    /// Pass 2: group consecutive same-marker lines into blocks.
     private var blocks: [Block] {
+        var lines: [Line] = [Line()]
         var out: [Block] = []
-        var run: [TxokoText.Segment] = []
-        func flushRun() {
-            // Drop the newline glue around fences so runs don't render blank lines.
-            if var last = run.last, last.tag == .text {
-                last.value = String(last.value.reversed().drop(while: { $0 == "\n" }).reversed())
-                run[run.count - 1] = last
-                if last.value.isEmpty { run.removeLast() }
-            }
-            if !run.isEmpty { out.append(.inline(run)) }
-            run = []
-        }
-        for seg in TxokoText.parse(text) {
-            if seg.tag == .cb {
-                flushRun()
-                out.append(.code(seg.value))
-            } else {
-                var s = seg
-                if run.isEmpty, case .some(.code) = out.last, s.tag == .text {
-                    s.value = String(s.value.drop(while: { $0 == "\n" }))
-                    if s.value.isEmpty { continue }
+
+        func flushLines() {
+            // Trailing empty line = the newline right before a fence; drop it.
+            if let last = lines.last, last.isEmpty { lines.removeLast() }
+            var i = 0
+            while i < lines.count {
+                let marker = lines[i].marker
+                if marker == .q || marker == .li {
+                    var group: [[TxokoText.Segment]] = []
+                    while i < lines.count, lines[i].marker == marker {
+                        group.append(lines[i].segs)
+                        i += 1
+                    }
+                    out.append(marker == .q ? .quote(group) : .bullets(group))
+                } else {
+                    var run: [TxokoText.Segment] = []
+                    var first = true
+                    while i < lines.count, lines[i].marker == nil {
+                        if !first { run.append(.init(.text, "\n")) }
+                        run.append(contentsOf: lines[i].segs)
+                        first = false
+                        i += 1
+                    }
+                    if !run.isEmpty { out.append(.inline(run)) }
                 }
-                run.append(s)
             }
+            lines = [Line()]
         }
-        flushRun()
+
+        var afterCode = false
+        for seg in TxokoText.parse(text) {
+            switch seg.tag {
+            case .cb:
+                flushLines()
+                out.append(.code(seg.value))
+                afterCode = true
+                continue
+            case .q, .li:
+                lines[lines.count - 1].marker = seg.tag
+            case .text:
+                var v = Substring(seg.value)
+                // Swallow the newline glue right after a fence.
+                if afterCode { v = v.drop(while: { $0 == "\n" }) }
+                let parts = v.split(separator: "\n", omittingEmptySubsequences: false)
+                for (n, part) in parts.enumerated() {
+                    if n > 0 { lines.append(Line()) }
+                    if !part.isEmpty {
+                        lines[lines.count - 1].segs.append(.init(.text, String(part)))
+                    }
+                }
+            default:
+                lines[lines.count - 1].segs.append(seg)
+            }
+            afterCode = false
+        }
+        flushLines()
         return out
     }
 
@@ -176,19 +224,29 @@ struct MessageBody: View {
         let blocks = self.blocks
         VStack(alignment: .leading, spacing: 5) {
             ForEach(Array(blocks.enumerated()), id: \.offset) { idx, block in
+                let isLast = idx == blocks.count - 1
                 switch block {
                 case .inline(let segs):
-                    inlineText(segs, isLast: idx == blocks.count - 1)
+                    inlineText(segs, isLast: isLast)
                         .textSelection(.enabled)
                         .fixedSize(horizontal: false, vertical: true)
+                case .quote(let lineSegs):
+                    QuoteBlockView(lines: lineSegs, myHandle: myHandle)
+                case .bullets(let lineSegs):
+                    BulletListView(lines: lineSegs, myHandle: myHandle)
                 case .code(let code):
                     CodeBlockView(code: code)
                 }
             }
-            if edited, case .some(.code) = blocks.last {
+            if edited, !isInlineLast(blocks) {
                 Text("(edited)").font(.caption2).foregroundStyle(.tertiary)
             }
         }
+    }
+
+    private func isInlineLast(_ blocks: [Block]) -> Bool {
+        if case .some(.inline) = blocks.last { return true }
+        return false
     }
 
     private func inlineText(_ segs: [TxokoText.Segment], isLast: Bool) -> Text {
@@ -197,6 +255,53 @@ struct MessageBody: View {
             t = t + Text("  (edited)").font(.caption2).foregroundStyle(.tertiary)
         }
         return t
+    }
+}
+
+/// "> " lines: grey bar on the left, content slightly dimmed.
+struct QuoteBlockView: View {
+    let lines: [[TxokoText.Segment]]
+    let myHandle: String?
+
+    var body: some View {
+        HStack(alignment: .top, spacing: 8) {
+            RoundedRectangle(cornerRadius: 1.5)
+                .fill(.quaternary)
+                .frame(width: 3)
+            joined
+                .foregroundStyle(.secondary)
+                .textSelection(.enabled)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(.vertical, 1)
+    }
+
+    private var joined: Text {
+        var out = Text("")
+        for (n, segs) in lines.enumerated() {
+            if n > 0 { out = out + Text("\n") }
+            out = out + RichText.render(segs, myHandle: myHandle)
+        }
+        return out
+    }
+}
+
+/// "- " lines: proper hanging bullets.
+struct BulletListView: View {
+    let lines: [[TxokoText.Segment]]
+    let myHandle: String?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 2) {
+            ForEach(Array(lines.enumerated()), id: \.offset) { _, segs in
+                HStack(alignment: .firstTextBaseline, spacing: 7) {
+                    Text("•").foregroundStyle(.secondary)
+                    RichText.render(segs, myHandle: myHandle)
+                        .textSelection(.enabled)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+        }
     }
 }
 
