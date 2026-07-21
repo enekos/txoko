@@ -123,8 +123,9 @@ public final class API: @unchecked Sendable {
         return try decode(o["channel"], as: Channel.self)
     }
 
-    public func joinChannel(ws: String, ch: String) async throws {
-        _ = try await request("POST", "/w/\(ws)/ch/\(ch)/join", body: [:])
+    public func joinChannel(ws: String, ch: String) async throws -> Channel {
+        let o = try await request("POST", "/w/\(ws)/ch/\(ch)/join", body: [:])
+        return try decode(o["channel"], as: Channel.self)
     }
 
     public func leaveChannel(ws: String, ch: String) async throws {

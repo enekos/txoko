@@ -226,16 +226,14 @@ public final class WorkspaceClient: @unchecked Sendable {
         lock.unlock()
         Task { [weak self] in
             guard let self else { return }
-            defer {
-                self.lock.lock(); self.backfilling.remove(ch); self.lock.unlock()
-            }
+            defer { _ = self.locked { self.backfilling.remove(ch) } }
             var cursor = after
             while true {
                 guard let page = try? await self.api.messages(ws: self.wsId, ch: ch, afterSeq: cursor, limit: 200)
                 else { break }
                 self.store.upsertMessages(self.wsId, page.messages)
                 if let last = page.messages.last {
-                    self.lock.lock(); self.knownMax[ch] = max(self.knownMax[ch] ?? 0, last.seq); self.lock.unlock()
+                    self.locked { self.knownMax[ch] = max(self.knownMax[ch] ?? 0, last.seq) }
                     cursor = last.seq
                 }
                 if !page.hasMore || page.messages.isEmpty { break }
@@ -243,6 +241,11 @@ public final class WorkspaceClient: @unchecked Sendable {
             self.onChange?(.messages(ch: ch))
             self.onChange?(.channels)
         }
+    }
+
+    private func locked<T>(_ f: () -> T) -> T {
+        lock.lock(); defer { lock.unlock() }
+        return f()
     }
 
     private func drainOutbox() {

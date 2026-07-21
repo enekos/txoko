@@ -308,9 +308,11 @@ final class AppModel {
     func createChannel(name: String, topic: String, isPrivate: Bool) async {
         guard let api, let wsId = activeWorkspaceId else { return }
         do {
-            let c = try await api.createChannel(ws: wsId, name: name,
+            var c = try await api.createChannel(ws: wsId, name: name,
                                                 topic: topic.isEmpty ? nil : topic,
                                                 kind: isPrivate ? .priv : .pub)
+            c.member = true
+            store.upsertChannels(wsId, [c])   // REST response may beat the WS event
             reloadChannels()
             activeChannelId = c.id
             showNewChannel = false
@@ -321,15 +323,21 @@ final class AppModel {
 
     func joinChannel(_ ch: Channel) async {
         guard let api, let wsId = activeWorkspaceId else { return }
-        try? await api.joinChannel(ws: wsId, ch: ch.id)
+        if var joined = try? await api.joinChannel(ws: wsId, ch: ch.id) {
+            joined.member = true
+            store.upsertChannels(wsId, [joined])
+        }
         reloadChannels()
         activeChannelId = ch.id
+        showJoinBrowser = false
     }
 
     func openDM(with user: User) async {
         guard let api, let wsId = activeWorkspaceId else { return }
         do {
-            let c = try await api.openDM(ws: wsId, userId: user.id)
+            var c = try await api.openDM(ws: wsId, userId: user.id)
+            c.member = true
+            store.upsertChannels(wsId, [c])
             reloadChannels()
             activeChannelId = c.id
         } catch {

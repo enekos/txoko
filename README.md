@@ -1,0 +1,71 @@
+# txoko
+
+A Slack clone: **native SwiftUI client** (macOS) + backend that runs entirely on
+**Cloudflare's free tier** (Workers + Durable Objects + D1). Basque: a *txoko* is a
+private clubhouse where members gather to cook and talk.
+
+Spec: `docs/SPEC.md` · Wire contract: `PROTOCOL.md` (the source of truth both sides
+are built against).
+
+```
+app/     SwiftUI macOS client (SPM, zero deps beyond the system)
+server/  Cloudflare Worker gate + WorkspaceHub DO + D1 (TypeScript, zero runtime deps)
+shared/  txoko-text conformance vectors (both parsers must pass)
+docs/    full product/architecture spec
+```
+
+## Run it
+
+**Server** (local — no Cloudflare account needed):
+```sh
+cd server
+pnpm install
+pnpm dev          # wrangler dev on http://127.0.0.1:8788 (auto-applies nothing; e2e does)
+npx wrangler d1 migrations apply DB --local   # first time only
+```
+
+**App**:
+```sh
+cd app
+swift run txoko
+```
+Sign in with any handle (dev auth), create a workspace, invite a second user with
+an invite code (run a second dev-auth login from another machine/user to chat).
+
+## Test matrix (all green as of 2026-07-21)
+
+| Suite | What | Count |
+|---|---|---|
+| `server: pnpm test` | txoko-text parser vs shared vectors | 29 |
+| `server: pnpm e2e` | full protocol against self-booted wrangler dev — auth rotation/reuse detection, invites, WS welcome/presence, ordering, idempotency, edit/del/react/typing/cursor, resume replay, backfill, private-channel isolation, FTS search, DMs, rate limits, oversize/bad-token closes | 44 |
+| `app: swift run txoko-tests` | parser vectors + ULID + store + frame codec | 49 |
+| `app: swift run txoko-selftest <url>` | headless client core vs live server — optimistic send/ack, cross-client delivery, offline outbox, resume | 18 |
+
+## What the UX does
+
+- **Local-first**: renders from SQLite instantly, network reconciles behind; full
+  offline reading; sends queue in an outbox and drain on reconnect (`cid`-idempotent).
+- **Optimistic send**: your message renders the same frame you hit ⏎.
+- **⌘K palette**: channels, people, actions — fuzzy matched, frecency-ranked.
+- **Catch Up (⇧⌘A)**: unreads as a swipeable stack; → marks read, ⏎ replies inline.
+- **Threads** (single-level), reactions, presence, typing, mention badges (+ Dock badge),
+  per-channel read cursors synced across devices, FTS5 search, edit (⌘↑ / ↑) and delete.
+
+## Security notes (see SPEC §7)
+
+- Hard tenant isolation: each workspace's messages live in a **separate SQLite DB
+  inside its own Durable Object** — no cross-workspace query surface exists.
+- Rotating refresh tokens with **family reuse detection** (theft revokes the family).
+- Tokens never in URLs; WS authenticates via first-frame `hello` inside the DO.
+- All SQL parameterized; FTS queries built from a sanitized term grammar.
+- Rate limits enforced in the DO; oversize frames close the socket.
+
+## v1 deviations from SPEC (deliberate, documented)
+
+- **Dev auth** (`POST /auth/dev`, gated by `DEV_AUTH=1`) instead of passkeys — WebAuthn
+  needs a deployed domain + Associated Domains entitlement. The session model
+  (short-lived access + rotating refresh) is the real one.
+- **ES256** access tokens instead of Ed25519 (SPEC's documented fallback).
+- txoko-text is implemented twice (TS + Swift) against **shared vectors** instead of
+  one Rust/WASM core; the WASM crate is a later milestone.
+- No files/R2, no push notifications yet (SPEC M4).
