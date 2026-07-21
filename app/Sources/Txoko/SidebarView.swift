@@ -94,6 +94,7 @@ struct SidebarView: View {
                 }
             }
             Divider()
+            Button("Edit profile…") { model.showProfileEditor = true }
             Button("Invite people…") {
                 model.showInvite = true
                 Task { await model.makeInvite() }

@@ -215,6 +215,10 @@ public final class WorkspaceClient: @unchecked Sendable {
             onChange?(.members)
         case .memberLeave:
             onChange?(.members)
+        case let .memberUpdate(user):
+            store.upsertUsers(wsId, [user])
+            if user.id == you.id { you = user }
+            onChange?(.members)
         case let .cursor(ch, seq):
             store.setChannelRead(wsId, ch: ch, seq: seq)
             onChange?(.channels)

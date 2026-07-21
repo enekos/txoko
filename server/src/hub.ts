@@ -18,6 +18,25 @@ interface Attachment {
   strikes?: number;
 }
 
+/** Public user shape as sent by the gate and stored in the members mirror. */
+interface UserJSON {
+  id: string;
+  handle: string;
+  display_name: string;
+  bio?: string;
+  kind?: string;
+  avatar?: string | null;
+}
+
+interface MemberRow {
+  user_id: string;
+  handle: string;
+  display_name: string;
+  bio: string | null;
+  avatar: string | null;
+  kind: string | null;
+}
+
 interface MsgRow {
   id: string;
   channel_id: string;
@@ -61,7 +80,8 @@ export class WorkspaceHub {
     this.sql.exec(`
       CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT);
       CREATE TABLE IF NOT EXISTS members(
-        user_id TEXT PRIMARY KEY, handle TEXT, display_name TEXT, role TEXT);
+        user_id TEXT PRIMARY KEY, handle TEXT, display_name TEXT, role TEXT,
+        bio TEXT DEFAULT '', avatar TEXT, kind TEXT DEFAULT 'user');
       CREATE TABLE IF NOT EXISTS channels(
         id TEXT PRIMARY KEY, name TEXT UNIQUE, topic TEXT, kind TEXT,
         created_by TEXT, created_at INTEGER, archived_at INTEGER);
@@ -83,6 +103,14 @@ export class WorkspaceHub {
         channel_id TEXT, user_id TEXT, last_read_seq INTEGER, at INTEGER,
         PRIMARY KEY (channel_id, user_id));
     `);
+    // Column upgrades for DOs created before profiles existed.
+    for (const ddl of [
+      `ALTER TABLE members ADD COLUMN bio TEXT DEFAULT ''`,
+      `ALTER TABLE members ADD COLUMN avatar TEXT`,
+      `ALTER TABLE members ADD COLUMN kind TEXT DEFAULT 'user'`,
+    ]) {
+      try { this.sql.exec(ddl); } catch { /* column already exists */ }
+    }
     try {
       this.sql.exec(`CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(id UNINDEXED, body)`);
     } catch {
@@ -117,10 +145,9 @@ export class WorkspaceHub {
 
     try {
       if (p === "/internal/init" && req.method === "POST") {
-        const b = (await req.json()) as { workspace: { id: string; slug: string; name: string }; owner: { id: string; handle: string; display_name: string } };
+        const b = (await req.json()) as { workspace: { id: string; slug: string; name: string }; owner: UserJSON };
         this.sql.exec(`INSERT OR REPLACE INTO meta(key, value) VALUES ('workspace', ?)`, JSON.stringify(b.workspace));
-        this.sql.exec(`INSERT OR REPLACE INTO members(user_id, handle, display_name, role) VALUES (?,?,?,?)`,
-          b.owner.id, b.owner.handle, b.owner.display_name, "owner");
+        this.upsertMember(b.owner, "owner");
         const chId = ulid();
         this.sql.exec(`INSERT INTO channels(id, name, topic, kind, created_by, created_at) VALUES (?,?,?,?,?,?)`,
           chId, "general", "This is txoko. Say kaixo.", "public", b.owner.id, now());
@@ -130,17 +157,31 @@ export class WorkspaceHub {
       }
 
       if (p === "/internal/member-add" && req.method === "POST") {
-        const b = (await req.json()) as { user: { id: string; handle: string; display_name: string }; role: string };
-        this.sql.exec(`INSERT OR REPLACE INTO members(user_id, handle, display_name, role) VALUES (?,?,?,?)`,
-          b.user.id, b.user.handle, b.user.display_name, b.role);
-        const general = this.one<{ id: string }>(`SELECT id FROM channels WHERE name = 'general'`);
+        const b = (await req.json()) as { user: UserJSON; role: string; general?: boolean };
+        this.upsertMember(b.user, b.role);
+        const joinGeneral = b.general !== false;
+        const general = joinGeneral ? this.one<{ id: string }>(`SELECT id FROM channels WHERE name = 'general'`) : null;
         if (general) {
           this.sql.exec(`INSERT OR IGNORE INTO channel_members(channel_id, user_id, added_by, added_at) VALUES (?,?,?,?)`,
             general.id, b.user.id, b.user.id, now());
           this.broadcastToChannel(general.id, {
             t: "ev", ch: general.id, seq: this.maxSeq(general.id),
-            ev: { k: "member.join", user: b.user, channel: general.id },
+            ev: { k: "member.join", user: this.userObj(b.user.id), channel: general.id },
           });
+        }
+        return json({ ok: true });
+      }
+
+      // Profile change fan-out from the gate: refresh the mirror, tell everyone.
+      if (p === "/internal/member-update" && req.method === "POST") {
+        const b = (await req.json()) as { user: UserJSON };
+        const existing = this.one<{ user_id: string }>(`SELECT user_id FROM members WHERE user_id = ?`, b.user.id);
+        if (existing) {
+          this.sql.exec(
+            `UPDATE members SET handle = ?, display_name = ?, bio = ?, avatar = ?, kind = ? WHERE user_id = ?`,
+            b.user.handle, b.user.display_name, b.user.bio ?? "", b.user.avatar ?? null,
+            b.user.kind ?? "user", b.user.id);
+          this.broadcastAll({ t: "ev", ch: "", seq: 0, ev: { k: "member.update", user: this.userObj(b.user.id) } });
         }
         return json({ ok: true });
       }
@@ -255,9 +296,9 @@ export class WorkspaceHub {
   private buildWelcome(uid: string, cursors: Record<string, unknown>) {
     const workspace = JSON.parse(this.one<{ value: string }>(`SELECT value FROM meta WHERE key = 'workspace'`)?.value ?? "{}");
     const you = this.userObj(uid);
-    const members = this.all<{ user_id: string; handle: string; display_name: string }>(
-      `SELECT user_id, handle, display_name FROM members`)
-      .map((m) => ({ id: m.user_id, handle: m.handle, display_name: m.display_name }));
+    const members = this.all<MemberRow>(
+      `SELECT user_id, handle, display_name, bio, avatar, kind FROM members`)
+      .map((m) => this.memberJSON(m));
 
     const chans = this.all<{ id: string; name: string; topic: string | null; kind: string; created_at: number; archived_at: number | null; member: number }>(
       `SELECT c.id, c.name, c.topic, c.kind, c.created_at, c.archived_at,
@@ -563,7 +604,7 @@ export class WorkspaceHub {
       chId, me.id, me.id, now());
     this.broadcastToChannel(chId, {
       t: "ev", ch: chId, seq: this.maxSeq(chId),
-      ev: { k: "member.join", user: { id: me.id, handle: me.handle, display_name: me.display_name }, channel: chId },
+      ev: { k: "member.join", user: this.userObj(me.id), channel: chId },
     });
     return json({ channel: this.channelJSON(chId, me.id) });
   }
@@ -580,12 +621,12 @@ export class WorkspaceHub {
     const c = this.one<{ id: string; kind: string }>(`SELECT id, kind FROM channels WHERE id = ?`, chId);
     if (!c) return err(404, "not_found", "channel not found");
     if (!this.isChannelMember(chId, me.id)) return err(403, "forbidden", "join the channel first");
-    const target = this.one<{ user_id: string; handle: string; display_name: string }>(
-      `SELECT user_id, handle, display_name FROM members WHERE user_id = ?`, userId);
+    const target = this.one<{ user_id: string }>(
+      `SELECT user_id FROM members WHERE user_id = ?`, userId);
     if (!target) return err(404, "not_found", "user not in workspace");
     this.sql.exec(`INSERT OR IGNORE INTO channel_members(channel_id, user_id, added_by, added_at) VALUES (?,?,?,?)`,
       chId, userId, me.id, now());
-    const user = { id: target.user_id, handle: target.handle, display_name: target.display_name };
+    const user = this.userObj(userId);
     this.broadcastToChannel(chId, {
       t: "ev", ch: chId, seq: this.maxSeq(chId), ev: { k: "member.join", user, channel: chId },
     });
@@ -646,10 +687,24 @@ export class WorkspaceHub {
     return c.kind === "public" || this.isChannelMember(ch, uid);
   }
 
+  private upsertMember(u: UserJSON, role: string) {
+    this.sql.exec(
+      `INSERT OR REPLACE INTO members(user_id, handle, display_name, role, bio, avatar, kind) VALUES (?,?,?,?,?,?,?)`,
+      u.id, u.handle, u.display_name, role, u.bio ?? "", u.avatar ?? null, u.kind ?? "user");
+  }
+
+  private memberJSON(m: MemberRow) {
+    return {
+      id: m.user_id, handle: m.handle, display_name: m.display_name,
+      bio: m.bio ?? "", kind: m.kind ?? "user", avatar: m.avatar ?? null,
+    };
+  }
+
   private userObj(uid: string) {
-    const m = this.one<{ user_id: string; handle: string; display_name: string }>(
-      `SELECT user_id, handle, display_name FROM members WHERE user_id = ?`, uid);
-    return m ? { id: m.user_id, handle: m.handle, display_name: m.display_name } : { id: uid, handle: "?", display_name: "?" };
+    const m = this.one<MemberRow>(
+      `SELECT user_id, handle, display_name, bio, avatar, kind FROM members WHERE user_id = ?`, uid);
+    return m ? this.memberJSON(m)
+             : { id: uid, handle: "?", display_name: "?", bio: "", kind: "user", avatar: null };
   }
 
   private channelJSON(chId: string, _uid: string) {

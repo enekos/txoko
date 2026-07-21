@@ -58,6 +58,8 @@ final class AppModel {
     var editingMessageId: String?
     var inviteCode: String?
     var toast: String?
+    var showProfileEditor = false
+    let avatars = AvatarStore()
 
     var onboardingError: String?
     var busy = false
@@ -433,6 +435,67 @@ final class AppModel {
             return true
         } catch {
             onboardingError = error.localizedDescription
+            toast = error.localizedDescription
+            return false
+        }
+    }
+
+    // MARK: - profile
+
+    func ensureAvatar(_ userId: String, etag: String) async {
+        await avatars.ensure(userId: userId, etag: etag, store: store, api: api)
+    }
+
+    /// Immediate local application; the member.update broadcast reconciles everyone else.
+    private func applyProfileUpdate(_ u: User) {
+        if var s = session, s.user.id == u.id {
+            s.user = u
+            session = s
+            store.saveSession(s)
+        }
+        if let wsId = activeWorkspaceId { store.upsertUsers(wsId, [u]) }
+        users[u.id] = u
+    }
+
+    func saveProfile(displayName: String, bio: String) async -> Bool {
+        guard let api else { return false }
+        do {
+            let u = try await api.updateProfile(displayName: displayName, bio: bio)
+            applyProfileUpdate(u)
+            return true
+        } catch {
+            toast = error.localizedDescription
+            return false
+        }
+    }
+
+    func setAvatar(_ image: NSImage) async -> Bool {
+        guard let api else { return false }
+        guard let data = AvatarImage.jpegSquare(image) else {
+            toast = "Couldn't process that image"
+            return false
+        }
+        do {
+            let u = try await api.uploadAvatar(data, contentType: "image/jpeg")
+            if let etag = u.avatar {
+                store.saveAvatar(userId: u.id, etag: etag, data: data)
+                avatars.put(userId: u.id, etag: etag, data: data)
+            }
+            applyProfileUpdate(u)
+            return true
+        } catch {
+            toast = error.localizedDescription
+            return false
+        }
+    }
+
+    func removeAvatar() async -> Bool {
+        guard let api else { return false }
+        do {
+            let u = try await api.deleteAvatar()
+            applyProfileUpdate(u)
+            return true
+        } catch {
             toast = error.localizedDescription
             return false
         }

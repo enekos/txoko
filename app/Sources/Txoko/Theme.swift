@@ -44,19 +44,39 @@ enum Theme {
 }
 
 struct Avatar: View {
+    @Environment(AppModel.self) private var model
     let userId: String
     let name: String
     var size: CGFloat = 32
 
+    private var etag: String? {
+        model.users[userId]?.avatar
+            ?? (model.you?.id == userId ? model.you?.avatar : nil)
+    }
+
     var body: some View {
-        RoundedRectangle(cornerRadius: size * 0.28, style: .continuous)
-            .fill(Theme.avatarColor(userId).gradient)
-            .frame(width: size, height: size)
-            .overlay(
-                Text(Theme.initials(name))
-                    .font(.system(size: size * 0.42, weight: .semibold, design: .rounded))
-                    .foregroundStyle(.white)
-            )
+        Group {
+            if let etag, let img = model.avatars.image(userId: userId, etag: etag) {
+                Image(nsImage: img)
+                    .resizable()
+                    .interpolation(.high)
+                    .scaledToFill()
+                    .frame(width: size, height: size)
+                    .clipShape(RoundedRectangle(cornerRadius: size * 0.28, style: .continuous))
+            } else {
+                RoundedRectangle(cornerRadius: size * 0.28, style: .continuous)
+                    .fill(Theme.avatarColor(userId).gradient)
+                    .frame(width: size, height: size)
+                    .overlay(
+                        Text(Theme.initials(name))
+                            .font(.system(size: size * 0.42, weight: .semibold, design: .rounded))
+                            .foregroundStyle(.white)
+                    )
+            }
+        }
+        .task(id: etag) {
+            if let etag { await model.ensureAvatar(userId, etag: etag) }
+        }
     }
 }
 

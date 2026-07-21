@@ -33,7 +33,13 @@ public final class SQLiteStore: @unchecked Sendable {
             user_id TEXT, handle TEXT, display_name TEXT);
         CREATE TABLE IF NOT EXISTS workspaces(id TEXT PRIMARY KEY, slug TEXT, name TEXT, role TEXT);
         CREATE TABLE IF NOT EXISTS users(
-            ws TEXT, id TEXT, handle TEXT, display_name TEXT, PRIMARY KEY(ws, id));
+            ws TEXT, id TEXT, handle TEXT, display_name TEXT,
+            bio TEXT DEFAULT '', avatar TEXT, kind TEXT DEFAULT 'user',
+            PRIMARY KEY(ws, id));
+        CREATE TABLE IF NOT EXISTS avatars(
+            user_id TEXT PRIMARY KEY, etag TEXT, data BLOB);
+        CREATE TABLE IF NOT EXISTS channel_prefs(
+            ws TEXT, ch TEXT, notify TEXT, PRIMARY KEY(ws, ch));
         CREATE TABLE IF NOT EXISTS channels(
             ws TEXT, id TEXT, name TEXT, topic TEXT, kind TEXT,
             created_at INTEGER, archived_at INTEGER, member INTEGER DEFAULT 0,
@@ -56,6 +62,14 @@ public final class SQLiteStore: @unchecked Sendable {
             ws TEXT, ch TEXT, body TEXT, updated_at INTEGER, PRIMARY KEY(ws, ch));
         CREATE TABLE IF NOT EXISTS frecency(key TEXT PRIMARY KEY, hits INTEGER DEFAULT 0, last INTEGER);
         """)
+        // Column upgrades for caches created before profiles existed.
+        for ddl in [
+            "ALTER TABLE users ADD COLUMN bio TEXT DEFAULT ''",
+            "ALTER TABLE users ADD COLUMN avatar TEXT",
+            "ALTER TABLE users ADD COLUMN kind TEXT DEFAULT 'user'",
+        ] {
+            try? exec(ddl)
+        }
     }
 
     // MARK: - low-level
@@ -84,6 +98,8 @@ public final class SQLiteStore: @unchecked Sendable {
             switch p {
             case nil: sqlite3_bind_null(stmt, idx)
             case let s as String: sqlite3_bind_text(stmt, idx, s, -1, SQLITE_TRANSIENT)
+            case let d as Data:
+                _ = d.withUnsafeBytes { sqlite3_bind_blob(stmt, idx, $0.baseAddress, Int32(d.count), SQLITE_TRANSIENT) }
             case let n as Int64: sqlite3_bind_int64(stmt, idx, n)
             case let n as Int: sqlite3_bind_int64(stmt, idx, Int64(n))
             case let b as Bool: sqlite3_bind_int(stmt, idx, b ? 1 : 0)
@@ -178,9 +194,10 @@ public final class SQLiteStore: @unchecked Sendable {
         q.sync {
             for u in users {
                 run("""
-                INSERT INTO users(ws, id, handle, display_name) VALUES(?,?,?,?)
-                ON CONFLICT(ws, id) DO UPDATE SET handle=excluded.handle, display_name=excluded.display_name
-                """, [ws, u.id, u.handle, u.display_name])
+                INSERT INTO users(ws, id, handle, display_name, bio, avatar, kind) VALUES(?,?,?,?,?,?,?)
+                ON CONFLICT(ws, id) DO UPDATE SET handle=excluded.handle, display_name=excluded.display_name,
+                  bio=excluded.bio, avatar=excluded.avatar, kind=excluded.kind
+                """, [ws, u.id, u.handle, u.display_name, u.bio, u.avatar, u.kind])
             }
         }
     }
@@ -188,11 +205,57 @@ public final class SQLiteStore: @unchecked Sendable {
     public func loadUsers(_ ws: String) -> [User] {
         var out: [User] = []
         q.sync {
-            query("SELECT id, handle, display_name FROM users WHERE ws=?", [ws]) { s in
-                out.append(User(id: self.text(s, 0), handle: self.text(s, 1), display_name: self.text(s, 2)))
+            query("SELECT id, handle, display_name, bio, avatar, kind FROM users WHERE ws=?", [ws]) { s in
+                out.append(User(id: self.text(s, 0), handle: self.text(s, 1), display_name: self.text(s, 2),
+                                bio: self.text(s, 3), avatar: self.textOpt(s, 4),
+                                kind: self.textOpt(s, 5) ?? "user"))
             }
         }
         return out
+    }
+
+    // MARK: - avatar blob cache
+
+    public func saveAvatar(userId: String, etag: String, data: Data) {
+        q.sync {
+            run("""
+            INSERT INTO avatars(user_id, etag, data) VALUES(?,?,?)
+            ON CONFLICT(user_id) DO UPDATE SET etag=excluded.etag, data=excluded.data
+            """, [userId, etag, data])
+        }
+    }
+
+    public func loadAvatar(userId: String) -> (etag: String, data: Data)? {
+        var out: (String, Data)?
+        q.sync {
+            query("SELECT etag, data FROM avatars WHERE user_id=?", [userId]) { s in
+                guard let blob = sqlite3_column_blob(s, 1) else { return }
+                let n = Int(sqlite3_column_bytes(s, 1))
+                out = (self.text(s, 0), Data(bytes: blob, count: n))
+            }
+        }
+        return out
+    }
+
+    // MARK: - notification prefs (all | mentions | mute)
+
+    public func notifyPref(_ ws: String, ch: String) -> String? {
+        var out: String?
+        q.sync {
+            query("SELECT notify FROM channel_prefs WHERE ws=? AND ch=?", [ws, ch]) { s in
+                out = self.text(s, 0)
+            }
+        }
+        return out
+    }
+
+    public func setNotifyPref(_ ws: String, ch: String, notify: String) {
+        q.sync {
+            run("""
+            INSERT INTO channel_prefs(ws, ch, notify) VALUES(?,?,?)
+            ON CONFLICT(ws, ch) DO UPDATE SET notify=excluded.notify
+            """, [ws, ch, notify])
+        }
     }
 
     public func upsertChannels(_ ws: String, _ channels: [Channel]) {

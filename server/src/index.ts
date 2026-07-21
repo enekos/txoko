@@ -1,7 +1,7 @@
 // txoko gate Worker: auth against D1, membership checks, forwards workspace
 // traffic to the WorkspaceHub DO with trusted identity headers (PROTOCOL §1).
 
-import { ulid, sha256hex, randomToken, json, err, now } from "./util.ts";
+import { ulid, sha256hex, sha256hexBytes, randomToken, json, err, now } from "./util.ts";
 import { signAccess, verifyAccess } from "./tokens.ts";
 export { WorkspaceHub } from "./hub.ts";
 
@@ -20,6 +20,35 @@ interface Identity {
   id: string;
   handle: string;
   display_name: string;
+  bio: string;
+  kind: string;
+  avatar_etag: string | null;
+}
+
+const IDENTITY_COLS = "id, handle, display_name, bio, kind, avatar_etag";
+
+/** Public user shape (PROTOCOL §1): avatar is the etag, fetch via /users/:id/avatar. */
+function userJSON(u: Identity) {
+  return {
+    id: u.id, handle: u.handle, display_name: u.display_name,
+    bio: u.bio ?? "", kind: u.kind ?? "user", avatar: u.avatar_etag ?? null,
+  };
+}
+
+async function loadUser(env: Env, id: string): Promise<Identity | null> {
+  return await env.DB.prepare(`SELECT ${IDENTITY_COLS} FROM users WHERE id = ?`)
+    .bind(id).first<Identity>();
+}
+
+/** Push a changed profile into every workspace DO the user belongs to. */
+async function fanoutProfile(env: Env, u: Identity) {
+  const ws = await env.DB.prepare("SELECT workspace_id FROM memberships WHERE user_id = ?")
+    .bind(u.id).all<{ workspace_id: string }>();
+  await Promise.all((ws.results ?? []).map((r) =>
+    hub(env, r.workspace_id).fetch(new Request("https://hub/internal/member-update", {
+      method: "POST",
+      body: JSON.stringify({ user: userJSON(u) }),
+    }))));
 }
 
 const HANDLE_RE = /^[a-z0-9_]{2,32}$/;
@@ -60,9 +89,7 @@ async function bearer(env: Env, req: Request): Promise<Identity | null> {
   if (!h?.startsWith("Bearer ")) return null;
   const claims = await verifyAccess(env.TXOKO_SIGNING_PUBLIC_JWK, h.slice(7));
   if (!claims) return null;
-  const u = await env.DB.prepare("SELECT id, handle, display_name FROM users WHERE id = ?")
-    .bind(claims.sub).first<Identity>();
-  return u ?? null;
+  return await loadUser(env, claims.sub);
 }
 
 async function membership(env: Env, ws: string, userId: string): Promise<string | null> {
@@ -122,17 +149,17 @@ export default {
         const display = String(b.display_name ?? "").slice(0, 80);
         if (!HANDLE_RE.test(handle)) return err(400, "bad_handle", "handle must be [a-z0-9_]{2,32}");
         if (!display) return err(400, "bad_display_name", "display_name required");
-        let user = await env.DB.prepare("SELECT id, handle, display_name FROM users WHERE handle = ?")
+        let user = await env.DB.prepare(`SELECT ${IDENTITY_COLS} FROM users WHERE handle = ?`)
           .bind(handle).first<Identity>();
         if (!user) {
-          user = { id: ulid(), handle, display_name: display };
+          user = { id: ulid(), handle, display_name: display, bio: "", kind: "user", avatar_etag: null };
           await env.DB.prepare("INSERT INTO users (id, handle, display_name, created_at) VALUES (?,?,?,?)")
             .bind(user.id, user.handle, user.display_name, now()).run();
           await audit(env, user.id, "user.create", user.id, null);
         }
         const s = await issueSession(env, user.id);
         await audit(env, user.id, "auth.login", null, null);
-        return json({ user, ...s });
+        return json({ user: userJSON(user), ...s });
       }
 
       if (route === "/auth/refresh" && req.method === "POST") {
@@ -186,7 +213,69 @@ export default {
           `SELECT w.id, w.slug, w.name, m.role FROM workspaces w
            JOIN memberships m ON m.workspace_id = w.id WHERE m.user_id = ? ORDER BY w.name`)
           .bind(me.id).all();
-        return json({ user: me, workspaces: ws.results });
+        return json({ user: userJSON(me), workspaces: ws.results });
+      }
+
+      // Profile: display name + bio. Changes fan out to every workspace DO.
+      if (route === "/me" && req.method === "PATCH") {
+        const b = await body(req);
+        if (b.display_name !== undefined) {
+          const display = String(b.display_name).trim().slice(0, 80);
+          if (!display) return err(400, "bad_display_name", "display_name must be non-empty");
+          await env.DB.prepare("UPDATE users SET display_name = ? WHERE id = ?").bind(display, me.id).run();
+        }
+        if (b.bio !== undefined) {
+          await env.DB.prepare("UPDATE users SET bio = ? WHERE id = ?")
+            .bind(String(b.bio).slice(0, 400), me.id).run();
+        }
+        const updated = (await loadUser(env, me.id))!;
+        await fanoutProfile(env, updated);
+        await audit(env, me.id, "user.update", me.id, null);
+        return json({ user: userJSON(updated) });
+      }
+
+      // Avatar upload: raw image body, client downscales beforehand.
+      if (route === "/me/avatar" && (req.method === "PUT" || req.method === "DELETE")) {
+        if (req.method === "PUT") {
+          const ct = req.headers.get("content-type") ?? "";
+          if (!["image/png", "image/jpeg", "image/webp"].includes(ct)) {
+            return err(415, "bad_type", "avatar must be image/png, image/jpeg, or image/webp");
+          }
+          const buf = await req.arrayBuffer();
+          if (buf.byteLength === 0 || buf.byteLength > 128 * 1024) {
+            return err(413, "too_large", "avatar must be 1 byte – 128 KiB");
+          }
+          const etag = (await sha256hexBytes(buf)).slice(0, 16);
+          await env.DB.prepare(
+            "UPDATE users SET avatar = ?, avatar_type = ?, avatar_etag = ? WHERE id = ?")
+            .bind(buf, ct, etag, me.id).run();
+        } else {
+          await env.DB.prepare(
+            "UPDATE users SET avatar = NULL, avatar_type = NULL, avatar_etag = NULL WHERE id = ?")
+            .bind(me.id).run();
+        }
+        const updated = (await loadUser(env, me.id))!;
+        await fanoutProfile(env, updated);
+        await audit(env, me.id, "user.avatar", me.id, null);
+        return json({ user: userJSON(updated) });
+      }
+
+      // Avatar fetch: any signed-in user; etag-immutable so clients cache hard.
+      if (seg[0] === "users" && seg.length === 3 && seg[2] === "avatar" && req.method === "GET") {
+        const row = await env.DB.prepare(
+          "SELECT avatar, avatar_type, avatar_etag FROM users WHERE id = ?")
+          .bind(seg[1]).first<{ avatar: ArrayBuffer | null; avatar_type: string | null; avatar_etag: string | null }>();
+        if (!row?.avatar || !row.avatar_etag) return err(404, "no_avatar", "user has no avatar");
+        if (req.headers.get("if-none-match") === row.avatar_etag) {
+          return new Response(null, { status: 304, headers: { etag: row.avatar_etag } });
+        }
+        return new Response(row.avatar, {
+          headers: {
+            "content-type": row.avatar_type ?? "application/octet-stream",
+            "etag": row.avatar_etag,
+            "cache-control": "private, max-age=31536000, immutable",
+          },
+        });
       }
 
       if (route === "/workspaces" && req.method === "POST") {
@@ -206,7 +295,7 @@ export default {
         ]);
         const init = await hub(env, id).fetch(new Request("https://hub/internal/init", {
           method: "POST",
-          body: JSON.stringify({ workspace: { id, slug, name }, owner: me }),
+          body: JSON.stringify({ workspace: { id, slug, name }, owner: userJSON(me) }),
         }));
         if (!init.ok) return err(500, "hub_init_failed", "workspace hub init failed");
         await audit(env, me.id, "workspace.create", id, id);
@@ -245,7 +334,7 @@ export default {
           ]);
           await hub(env, inv.workspace_id).fetch(new Request("https://hub/internal/member-add", {
             method: "POST",
-            body: JSON.stringify({ user: me, role: "member" }),
+            body: JSON.stringify({ user: userJSON(me), role: "member" }),
           }));
           await audit(env, me.id, "invite.redeem", inv.id, inv.workspace_id);
         }
