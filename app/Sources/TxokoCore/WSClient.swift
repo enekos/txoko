@@ -89,11 +89,6 @@ public final class WSClient: NSObject, @unchecked Sendable {
                     }
                 }()
                 if let data, let frame = ServerFrame.decode(data) {
-                    if case .welcome = frame {
-                        self.lock.lock(); self.attempt = 0; self.lock.unlock()
-                        self.handler?(.state(.connected))
-                        self.startPing()
-                    }
                     if case let .bye(code, _) = frame, code == 4001 || code == 4003 {
                         // auth-level rejection: do not hammer reconnect
                         self.handler?(.frame(frame))
@@ -101,7 +96,14 @@ public final class WSClient: NSObject, @unchecked Sendable {
                         self.handler?(.state(.idle))
                         return
                     }
+                    // Deliver the frame first so a welcome is fully applied
+                    // before .connected fires (outbox drain relies on that).
                     self.handler?(.frame(frame))
+                    if case .welcome = frame {
+                        self.lock.lock(); self.attempt = 0; self.lock.unlock()
+                        self.handler?(.state(.connected))
+                        self.startPing()
+                    }
                 }
                 self.receiveLoop(on: t)
             }
