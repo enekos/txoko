@@ -54,7 +54,7 @@ TTL 15 min. Refresh: opaque 43-char b64url (256-bit); only its SHA-256 is stored
 |---|---|---|
 | GET | `/w/:ws/ws` | **WebSocket upgrade** (§2) |
 | GET | `/w/:ws/ch/:id/messages?before_seq=&after_seq=&limit=` | `{messages: [msg], has_more}` — `after_seq`: ascending gap-fill; `before_seq`: descending history; limit ≤ 200, default 50 |
-| GET | `/w/:ws/search?q=` | `{results: [{msg, channel_name}]}` — FTS5, caller-visible channels only, ≤ 50 |
+| GET | `/w/:ws/search?q=` | `{results: [{msg, channel_name, snippet}]}` — FTS5 (porter unicode61), bm25-ranked, caller-visible channels only, ≤ 50. Query grammar: free terms (prefix-matched) plus filters `from:@handle`, `in:#channel`, `has:link`, `before:`/`after:YYYY-MM-DD`; filters-only queries scan by recency. `snippet` is a body excerpt with `…` around matched terms (null without FTS) |
 | POST | `/w/:ws/channels` `{name, topic?, kind: "public"\|"private"}` | `{channel}` — creator auto-joined |
 | POST | `/w/:ws/ch/:id/join` | `{channel}` — public channels only |
 | POST | `/w/:ws/ch/:id/leave` | `{ok:true}` |

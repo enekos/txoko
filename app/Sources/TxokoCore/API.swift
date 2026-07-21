@@ -231,6 +231,8 @@ public final class API: @unchecked Sendable {
     public struct SearchHit: Sendable {
         public var msg: Message
         public var channelName: String
+        /// Body excerpt with \u{1}…\u{2} around matched terms (FTS5 snippet).
+        public var snippet: String?
     }
 
     public func search(ws: String, q: String) async throws -> [SearchHit] {
@@ -239,7 +241,8 @@ public final class API: @unchecked Sendable {
         guard let arr = o["results"] as? [[String: Any]] else { return [] }
         return arr.compactMap { hit in
             guard let msg = try? decode(hit["msg"], as: Message.self) else { return nil }
-            return SearchHit(msg: msg, channelName: (hit["channel_name"] as? String) ?? "")
+            return SearchHit(msg: msg, channelName: (hit["channel_name"] as? String) ?? "",
+                             snippet: hit["snippet"] as? String)
         }
     }
 }

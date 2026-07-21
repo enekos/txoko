@@ -231,6 +231,7 @@ struct JoinBrowserSheet: View {
 struct SearchSheet: View {
     @Environment(AppModel.self) private var model
     @FocusState private var focused: Bool
+    @State private var selected: Int = 0
 
     var body: some View {
         @Bindable var model = model
@@ -241,47 +242,118 @@ struct SearchSheet: View {
                     .textFieldStyle(.plain)
                     .font(.title3)
                     .focused($focused)
-                    .onSubmit { Task { await model.runSearch() } }
+                    .onSubmit { jumpSelected() }
+                    .onKeyPress(.downArrow) { move(1); return .handled }
+                    .onKeyPress(.upArrow) { move(-1); return .handled }
             }
-            .padding(14)
+            .padding(.horizontal, 14)
+            .padding(.top, 14)
+            .padding(.bottom, 8)
+            Text("Filters: from:@handle · in:#channel · has:link · before:/after:YYYY-MM-DD")
+                .font(.caption)
+                .foregroundStyle(.tertiary)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, 14)
+                .padding(.bottom, 10)
             Divider()
             if model.searchResults.isEmpty {
                 ContentUnavailableView.search(text: model.searchQuery)
                     .frame(height: 260)
             } else {
-                List(model.searchResults, id: \.msg.id) { hit in
-                    Button {
-                        model.jump(to: hit)
-                    } label: {
-                        VStack(alignment: .leading, spacing: 3) {
-                            HStack {
-                                Text("#\(hit.channelName)")
-                                    .font(.caption.weight(.semibold))
-                                    .foregroundStyle(Color.accentColor)
-                                Text(model.displayName(hit.msg.author))
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                                Spacer()
-                                Text(TimeFmt.dayLabel(hit.msg.at))
-                                    .font(.caption2)
-                                    .foregroundStyle(.tertiary)
-                            }
-                            RichText.render(hit.msg.body, myHandle: model.you?.handle)
-                                .lineLimit(2)
-                        }
-                        .padding(.vertical, 3)
-                        .contentShape(Rectangle())
+                ScrollViewReader { proxy in
+                    List(Array(model.searchResults.enumerated()), id: \.element.msg.id) { idx, hit in
+                        SearchResultRow(hit: hit, isSelected: idx == selected)
+                            .id(idx)
+                            .listRowBackground(
+                                idx == selected
+                                    ? Color.accentColor.opacity(0.14)
+                                    : Color.clear)
+                            .onTapGesture { model.jump(to: hit) }
+                            .onHover { if $0 { selected = idx } }
                     }
-                    .buttonStyle(.plain)
+                    .frame(height: 340)
+                    .onChange(of: selected) { _, s in proxy.scrollTo(s) }
                 }
-                .frame(height: 320)
             }
         }
-        .frame(width: 560)
+        .frame(width: 580)
         .task(id: model.searchQuery) {
             try? await Task.sleep(nanoseconds: 250_000_000)
             await model.runSearch()
+            selected = 0
         }
         .onAppear { focused = true }
+    }
+
+    private func move(_ delta: Int) {
+        let n = model.searchResults.count
+        guard n > 0 else { return }
+        selected = min(max(selected + delta, 0), n - 1)
+    }
+
+    private func jumpSelected() {
+        guard model.searchResults.indices.contains(selected) else {
+            Task { await model.runSearch() }
+            return
+        }
+        model.jump(to: model.searchResults[selected])
+    }
+}
+
+struct SearchResultRow: View {
+    @Environment(AppModel.self) private var model
+    let hit: API.SearchHit
+    let isSelected: Bool
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 3) {
+            HStack {
+                Text("#\(hit.channelName)")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(Color.accentColor)
+                Text(model.displayName(hit.msg.author))
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                Spacer()
+                Text(TimeFmt.dayLabel(hit.msg.at))
+                    .font(.caption2)
+                    .foregroundStyle(.tertiary)
+            }
+            if let snippet = hit.snippet, !snippet.isEmpty {
+                Text(Self.snippetAttr(snippet))
+                    .lineLimit(2)
+            } else {
+                RichText.render(hit.msg.body, myHandle: model.you?.handle)
+                    .lineLimit(2)
+            }
+        }
+        .padding(.vertical, 3)
+        .contentShape(Rectangle())
+    }
+
+    /// FTS5 snippet with \u{1}…\u{2} match markers → highlighted runs.
+    static func snippetAttr(_ s: String) -> AttributedString {
+        var out = AttributedString()
+        var current = ""
+        var highlighted = false
+        func flush() {
+            guard !current.isEmpty else { return }
+            var run = AttributedString(current)
+            if highlighted {
+                run.font = .body.bold()
+                run.foregroundColor = .accentColor
+            }
+            out += run
+            current = ""
+        }
+        for ch in s {
+            switch ch {
+            case "\u{1}": flush(); highlighted = true
+            case "\u{2}": flush(); highlighted = false
+            default: current.append(ch)
+            }
+        }
+        flush()
+        return out
     }
 }

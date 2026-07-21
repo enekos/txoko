@@ -112,7 +112,17 @@ export class WorkspaceHub {
       try { this.sql.exec(ddl); } catch { /* column already exists */ }
     }
     try {
-      this.sql.exec(`CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(id UNINDEXED, body)`);
+      // fts_v 2: porter stemming + unicode61. Upgrading drops and re-indexes
+      // (message bodies are the source of truth; the index is disposable).
+      const v = this.one<{ value: string }>(`SELECT value FROM meta WHERE key = 'fts_v'`)?.value;
+      if (v !== "2") {
+        this.sql.exec(`DROP TABLE IF EXISTS messages_fts`);
+        this.sql.exec(
+          `CREATE VIRTUAL TABLE messages_fts USING fts5(id UNINDEXED, body, tokenize='porter unicode61')`);
+        this.sql.exec(
+          `INSERT INTO messages_fts(id, body) SELECT id, body FROM messages WHERE deleted_at IS NULL`);
+        this.sql.exec(`INSERT OR REPLACE INTO meta(key, value) VALUES ('fts_v', '2')`);
+      }
     } catch {
       this.ftsAvailable = false; // fall back to LIKE search
     }
@@ -541,40 +551,99 @@ export class WorkspaceHub {
     return json({ messages: rows.map((r) => this.msgJSON(r, true)), has_more: hasMore });
   }
 
-  private restSearch(uid: string, q: string): Response {
-    const query = q.trim();
-    if (query.length < 2) return json({ results: [] });
-    let ids: string[] = [];
-    if (this.ftsAvailable) {
-      try {
-        // FTS5 query built from sanitized terms — never the raw user string.
-        const terms = query.split(/\s+/).map((t) => t.replace(/[^\p{L}\p{N}]/gu, "")).filter(Boolean);
-        if (!terms.length) return json({ results: [] });
-        const match = terms.map((t) => `"${t}"*`).join(" ");
-        ids = this.all<{ id: string }>(
-          `SELECT id FROM messages_fts WHERE messages_fts MATCH ? LIMIT 200`, match).map((r) => r.id);
-      } catch {
-        ids = [];
+  /** `from:@handle in:#channel has:link before:/after:YYYY-MM-DD` + FTS terms. */
+  private parseSearchQuery(q: string) {
+    const filters = {
+      author: null as string | null | false,  // false = filter present but unresolvable
+      channel: null as string | null | false,
+      hasLink: false,
+      before: null as number | null,
+      after: null as number | null,
+    };
+    const terms: string[] = [];
+    for (const tok of q.trim().split(/\s+/).filter(Boolean)) {
+      const m = tok.match(/^(from|in|has|before|after):(.*)$/);
+      if (!m || !m[2]) { terms.push(tok); continue; }
+      const val = m[2];
+      if (m[1] === "from") {
+        const handle = val.replace(/^@/, "").toLowerCase();
+        const u = this.one<{ user_id: string }>(`SELECT user_id FROM members WHERE handle = ?`, handle);
+        filters.author = u?.user_id ?? false;
+      } else if (m[1] === "in") {
+        const name = val.replace(/^#/, "").toLowerCase();
+        const c = this.one<{ id: string }>(`SELECT id FROM channels WHERE name = ?`, name);
+        filters.channel = c?.id ?? false;
+      } else if (m[1] === "has") {
+        if (val === "link") filters.hasLink = true;
+        else terms.push(val);
+      } else {
+        const t = Date.parse(val);
+        if (Number.isNaN(t)) { terms.push(val); continue; }
+        if (m[1] === "before") filters.before = t;
+        else filters.after = t + 24 * 3600 * 1000; // inclusive day
       }
     }
-    let rows: (MsgRow & { name: string; kind: string; cm: number })[];
+    return { filters, terms };
+  }
+
+  private restSearch(uid: string, q: string): Response {
+    const { filters, terms } = this.parseSearchQuery(q);
+    // A filter naming an unknown handle/channel can never match anything.
+    if (filters.author === false || filters.channel === false) return json({ results: [] });
+    const hasFilters = filters.author || filters.channel || filters.hasLink || filters.before || filters.after;
+    if (!terms.length && !hasFilters) return json({ results: [] });
+    if (terms.length && terms.join("").length < 2 && !hasFilters) return json({ results: [] });
+
     const visibility = `(c.kind = 'public' OR EXISTS(
         SELECT 1 FROM channel_members v WHERE v.channel_id = c.id AND v.user_id = ?))`;
-    if (this.ftsAvailable && ids.length) {
-      rows = this.all(
-        `SELECT m.*, c.name, c.kind, 1 AS cm FROM messages m JOIN channels c ON c.id = m.channel_id
-         WHERE m.id IN (${ids.map(() => "?").join(",")}) AND m.deleted_at IS NULL AND ${visibility}
-         ORDER BY m.created_at DESC LIMIT 50`, ...ids, uid);
-    } else if (this.ftsAvailable) {
-      rows = [];
-    } else {
-      rows = this.all(
-        `SELECT m.*, c.name, c.kind, 1 AS cm FROM messages m JOIN channels c ON c.id = m.channel_id
-         WHERE m.body LIKE ? AND m.deleted_at IS NULL AND ${visibility}
-         ORDER BY m.created_at DESC LIMIT 50`, `%${query}%`, uid);
+    const conds: string[] = [`m.deleted_at IS NULL`, visibility];
+    const params: unknown[] = [uid];
+    if (filters.author) { conds.push(`m.author_id = ?`); params.push(filters.author); }
+    if (filters.channel) { conds.push(`m.channel_id = ?`); params.push(filters.channel); }
+    if (filters.hasLink) conds.push(`(m.body LIKE '%https://%' OR m.body LIKE '%http://%')`);
+    if (filters.before) { conds.push(`m.created_at < ?`); params.push(filters.before); }
+    if (filters.after) { conds.push(`m.created_at >= ?`); params.push(filters.after); }
+
+    type Row = MsgRow & { name: string; snip?: string | null };
+    let rows: Row[] = [];
+    // FTS5 query built from sanitized terms — never the raw user string.
+    const sanitized = terms.map((t) => t.replace(/[^\p{L}\p{N}]/gu, "")).filter(Boolean);
+    if (terms.length && sanitized.length) {
+      if (!this.ftsAvailable) {
+        // LIKE fallback (no fts5 in this runtime): substring match, no snippet.
+        rows = this.all<Row>(
+          `SELECT m.*, c.name, NULL AS snip FROM messages m JOIN channels c ON c.id = m.channel_id
+           WHERE m.body LIKE ? AND ${conds.join(" AND ")}
+           ORDER BY m.created_at DESC LIMIT 50`, `%${sanitized.join(" ")}%`, ...params);
+      } else {
+        try {
+          const match = sanitized.map((t) => `"${t}"*`).join(" ");
+          rows = this.all<Row>(
+            `SELECT m.*, c.name,
+                    snippet(messages_fts, 1, char(1), char(2), '…', 12) AS snip,
+                    bm25(messages_fts) AS score
+             FROM messages_fts
+             JOIN messages m ON m.id = messages_fts.id
+             JOIN channels c ON c.id = m.channel_id
+             WHERE messages_fts MATCH ? AND ${conds.join(" AND ")}
+             ORDER BY score, m.created_at DESC LIMIT 50`, match, ...params);
+        } catch {
+          rows = [];
+        }
+      }
+    } else if (hasFilters) {
+      // Filters only: recency-ordered scan.
+      rows = this.all<Row>(
+        `SELECT m.*, c.name, NULL AS snip FROM messages m JOIN channels c ON c.id = m.channel_id
+         WHERE ${conds.join(" AND ")}
+         ORDER BY m.created_at DESC LIMIT 50`, ...params);
     }
     return json({
-      results: rows.map((r) => ({ msg: this.msgJSON(r, true), channel_name: r.name })),
+      results: rows.map((r) => ({
+        msg: this.msgJSON(r, true),
+        channel_name: r.name,
+        snippet: r.snip ?? null,
+      })),
     });
   }
 
