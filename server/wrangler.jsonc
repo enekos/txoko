@@ -7,13 +7,15 @@
   },
   "migrations": [{ "tag": "v1", "new_sqlite_classes": ["WorkspaceHub"] }],
   "d1_databases": [
-    { "binding": "DB", "database_name": "txoko", "database_id": "txoko-local" }
+    { "binding": "DB", "database_name": "txoko", "database_id": "da020c15-b017-46da-8a5e-8bef1f0a1fef" }
   ],
   "vars": {
     "DEV_AUTH": "1",
     "PROTO": "1",
-    // DEV keypair only — production uses `wrangler secret put` for the private half.
-    "TXOKO_SIGNING_PRIVATE_JWK": "{\"kty\":\"EC\",\"x\":\"3DiiSg-PxPsMnZIIIP9p8Miu8yNiiev5MH6DjclfzMQ\",\"y\":\"JFKDZMqiV6hLSfi9pw_TNkpH0ue-bgCCMQRlHntxk-k\",\"crv\":\"P-256\",\"d\":\"eANiii8vCjQO8LZ0ZM0vT6zp8UMC5jWflt3eTlP04sE\"}",
-    "TXOKO_SIGNING_PUBLIC_JWK": "{\"kty\":\"EC\",\"x\":\"3DiiSg-PxPsMnZIIIP9p8Miu8yNiiev5MH6DjclfzMQ\",\"y\":\"JFKDZMqiV6hLSfi9pw_TNkpH0ue-bgCCMQRlHntxk-k\",\"crv\":\"P-256\"}"
+    // PRODUCTION public key only (public keys are not secret). The private half
+    // lives in `wrangler secret put TXOKO_SIGNING_PRIVATE_JWK` — never in this file.
+    // Local dev: both halves of the DEV keypair come from `.dev.vars` (see
+    // `.dev.vars.example`), which overrides these vars under `wrangler dev`.
+    "TXOKO_SIGNING_PUBLIC_JWK": "{\"kty\":\"EC\",\"x\":\"1dKztWSxnssKv5F9ZRKLElgKyVrK2_xlot8m-oWWUBw\",\"y\":\"4_VJjsUJFnCb-bgsrxSU8VrSi9ly6bTn4J2nKGFmR5g\",\"crv\":\"P-256\"}"
   }
 }

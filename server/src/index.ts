@@ -9,6 +9,8 @@ export interface Env {
   DB: D1Database;
   HUB: DurableObjectNamespace;
   DEV_AUTH: string;
+  /** When set (non-empty), POST /auth/dev requires a matching `secret` body field. */
+  DEV_AUTH_SECRET?: string;
   PROTO: string;
   TXOKO_SIGNING_PRIVATE_JWK: string;
   TXOKO_SIGNING_PUBLIC_JWK: string;
@@ -113,6 +115,9 @@ export default {
         if (env.DEV_AUTH !== "1") return err(403, "dev_auth_disabled", "dev auth is disabled");
         if (ipLimited(req)) return err(429, "rate_limited", "too many attempts");
         const b = await body(req);
+        if (env.DEV_AUTH_SECRET && b.secret !== env.DEV_AUTH_SECRET) {
+          return err(403, "bad_instance_key", "missing or wrong instance key");
+        }
         const handle = String(b.handle ?? "").toLowerCase();
         const display = String(b.display_name ?? "").slice(0, 80);
         if (!HANDLE_RE.test(handle)) return err(400, "bad_handle", "handle must be [a-z0-9_]{2,32}");

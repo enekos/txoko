@@ -1,0 +1,16 @@
+# Copy this file to server/.dev.vars to run `wrangler dev` / `pnpm e2e` locally.
+#   cp .dev.vars.example .dev.vars
+# `wrangler dev` reads .dev.vars automatically; these values OVERRIDE the
+# production vars in wrangler.jsonc during local dev.
+#
+# This is the shared DEV signing keypair. It is intentionally committed: it was
+# already public in git history (old wrangler.jsonc) and is dev-only — it signs
+# nothing outside your local simulator. Production uses a different keypair whose
+# private half exists only as a Cloudflare secret (`wrangler secret put
+# TXOKO_SIGNING_PRIVATE_JWK`); its public half is in wrangler.jsonc vars.
+TXOKO_SIGNING_PRIVATE_JWK='{"kty":"EC","x":"3DiiSg-PxPsMnZIIIP9p8Miu8yNiiev5MH6DjclfzMQ","y":"JFKDZMqiV6hLSfi9pw_TNkpH0ue-bgCCMQRlHntxk-k","crv":"P-256","d":"eANiii8vCjQO8LZ0ZM0vT6zp8UMC5jWflt3eTlP04sE"}'
+TXOKO_SIGNING_PUBLIC_JWK='{"kty":"EC","x":"3DiiSg-PxPsMnZIIIP9p8Miu8yNiiev5MH6DjclfzMQ","y":"JFKDZMqiV6hLSfi9pw_TNkpH0ue-bgCCMQRlHntxk-k","crv":"P-256"}'
+
+# Optional: set to require a `secret` field on POST /auth/dev (mirrors prod).
+# Leave unset for normal local dev.
+# DEV_AUTH_SECRET='change-me'

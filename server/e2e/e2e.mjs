@@ -1,6 +1,9 @@
-// Full-protocol e2e against a self-booted `wrangler dev` (local simulators only).
-//   node e2e/e2e.mjs
-// Boots on port 8788, applies D1 migrations, runs the scenario, tears down.
+// Full-protocol e2e against a self-booted `wrangler dev` (local simulators only)
+// or a deployed instance.
+//   node e2e/e2e.mjs                          # boots wrangler dev, applies migrations, tears down
+//   E2E_PORT=8799 node e2e/e2e.mjs            # local, but on another port
+//   E2E_BASE=https://txoko.<acct>.workers.dev E2E_SECRET=<instance key> node e2e/e2e.mjs
+//     → remote: no boot/teardown/migrations; https→wss; passes `secret` to /auth/dev.
 
 import { spawn, execSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
@@ -8,8 +11,11 @@ import { dirname, join } from "node:path";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const serverDir = join(here, "..");
-const PORT = 8788;
-const BASE = `http://127.0.0.1:${PORT}`;
+const PORT = Number(process.env.E2E_PORT || 8788);
+const REMOTE = process.env.E2E_BASE ? process.env.E2E_BASE.replace(/\/+$/, "") : null;
+const DEV_SECRET = process.env.E2E_SECRET || null;
+const BASE = REMOTE ?? `http://127.0.0.1:${PORT}`;
+const WS_BASE = BASE.replace(/^http/, "ws"); // http→ws, https→wss
 
 let passed = 0, failed = 0;
 function check(name, cond, detail = "") {
@@ -42,7 +48,7 @@ class Client {
   }
   connect(wsId, token, cursors) {
     return new Promise((resolve, reject) => {
-      this.ws = new WebSocket(`ws://127.0.0.1:${PORT}/api/v1/w/${wsId}/ws`);
+      this.ws = new WebSocket(`${WS_BASE}/api/v1/w/${wsId}/ws`);
       this.ws.onopen = () => {
         this.ws.send(JSON.stringify({ t: "hello", tok: token, ...(cursors ? { cursors } : {}) }));
         resolve();
@@ -85,19 +91,24 @@ class Client {
   close() { try { this.ws?.close(); } catch { /* gone */ } }
 }
 
-// ---------- boot wrangler dev
+// ---------- boot wrangler dev (skipped when E2E_BASE targets a deployed instance)
 
-console.log("applying D1 migrations (local)…");
-execSync("npx wrangler d1 migrations apply DB --local", { cwd: serverDir, stdio: "inherit" });
-
-console.log("booting wrangler dev…");
-const wrangler = spawn("npx", ["wrangler", "dev", "--port", String(PORT)], {
-  cwd: serverDir,
-  stdio: ["ignore", "pipe", "pipe"],
-});
+let wrangler = null;
 let bootLog = "";
-wrangler.stdout.on("data", (d) => { bootLog += d; });
-wrangler.stderr.on("data", (d) => { bootLog += d; });
+if (!REMOTE) {
+  console.log("applying D1 migrations (local)…");
+  execSync("npx wrangler d1 migrations apply DB --local", { cwd: serverDir, stdio: "inherit" });
+
+  console.log("booting wrangler dev…");
+  wrangler = spawn("npx", ["wrangler", "dev", "--port", String(PORT)], {
+    cwd: serverDir,
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  wrangler.stdout.on("data", (d) => { bootLog += d; });
+  wrangler.stderr.on("data", (d) => { bootLog += d; });
+} else {
+  console.log(`targeting deployed instance ${BASE}`);
+}
 
 async function waitReady() {
   for (let i = 0; i < 120; i++) {
@@ -111,6 +122,7 @@ async function waitReady() {
 }
 
 function teardown(code) {
+  if (!wrangler) return process.exit(code);
   try { wrangler.kill("SIGTERM"); } catch { /* gone */ }
   setTimeout(() => {
     try { wrangler.kill("SIGKILL"); } catch { /* gone */ }
@@ -124,6 +136,10 @@ process.on("SIGINT", () => teardown(130));
 
 const tag = Math.random().toString(36).slice(2, 8);
 
+// /auth/dev with the instance key (E2E_SECRET) when targeting a gated deployment.
+const devAuth = (handle, display_name) =>
+  api("POST", "/auth/dev", { body: { handle, display_name, ...(DEV_SECRET ? { secret: DEV_SECRET } : {}) } });
+
 async function main() {
   if (!(await waitReady())) {
     console.error("wrangler dev did not become ready. boot log tail:\n" + bootLog.slice(-2000));
@@ -135,8 +151,20 @@ async function main() {
   check("health", health.status === 200 && health.json.ok === true && health.json.proto === 1);
 
   // ---- auth
-  const ana = (await api("POST", "/auth/dev", { body: { handle: `ana_${tag}`, display_name: "Ana" } })).json;
-  const mikel = (await api("POST", "/auth/dev", { body: { handle: `mikel_${tag}`, display_name: "Mikel" } })).json;
+  // dev-auth gate: DEV_AUTH_SECRET set (deployed) → wrong secret is 403 bad_instance_key;
+  // unset (local default) → the extra field is ignored and login works unchanged.
+  const gateProbe = await api("POST", "/auth/dev",
+    { body: { handle: `gate_${tag}`, display_name: "Gate", secret: "definitely-wrong" } });
+  if (DEV_SECRET) {
+    check("auth: wrong instance key → 403 bad_instance_key",
+      gateProbe.status === 403 && gateProbe.json?.error?.code === "bad_instance_key");
+  } else {
+    check("auth: secret field ignored when DEV_AUTH_SECRET unset",
+      gateProbe.status === 200 && !!gateProbe.json?.access);
+  }
+
+  const ana = (await devAuth(`ana_${tag}`, "Ana")).json;
+  const mikel = (await devAuth(`mikel_${tag}`, "Mikel")).json;
   check("auth: dev users created", !!ana?.access && !!mikel?.access);
 
   const rot = await api("POST", "/auth/refresh", { body: { refresh: ana.refresh } });
@@ -147,7 +175,7 @@ async function main() {
   const afterRevoke = await api("POST", "/auth/refresh", { body: { refresh: rot.json.refresh } });
   check("auth: family revoked after reuse", afterRevoke.status === 401);
   // get ana a fresh session
-  const ana2 = (await api("POST", "/auth/dev", { body: { handle: `ana_${tag}`, display_name: "Ana" } })).json;
+  const ana2 = (await devAuth(`ana_${tag}`, "Ana")).json;
   const anaTok = ana2.access;
   const mikelTok = mikel.access;
 
@@ -169,7 +197,7 @@ async function main() {
   check("me: mikel sees workspace", meMikel.workspaces.some((w) => w.id === ws.id));
 
   // membership required for /w/*
-  const outsider = (await api("POST", "/auth/dev", { body: { handle: `evil_${tag}`, display_name: "Evil" } })).json;
+  const outsider = (await devAuth(`evil_${tag}`, "Evil")).json;
   const denied = await api("GET", `/w/${ws.id}/search?q=hello`, { token: outsider.access });
   check("gate: non-member blocked from workspace routes", denied.status === 403);
 
@@ -289,6 +317,14 @@ async function main() {
   const s1 = (await api("GET", `/w/${ws.id}/search?q=edited`, { token: mikelTok })).json;
   check("search: finds edited body", s1.results.some((r) => r.msg.id === ack1.id));
 
+  // ---- FTS5 vs LIKE probe (informational, not a check): FTS5 matches token
+  // prefixes only, LIKE matches substrings — a mid-word fragment separates them.
+  A.send({ t: "msg", cid: "CIDFTS", ch: general.id, body: `xyzzyplugh${tag}` });
+  await A.wait((f) => f.t === "ack" && f.cid === "CIDFTS");
+  const ftsProbe = (await api("GET", `/w/${ws.id}/search?q=zzyplugh`, { token: anaTok })).json;
+  console.log(`INFO search backend: ${ftsProbe.results.length > 0
+    ? "LIKE fallback (mid-word substring matched)" : "FTS5 (mid-word substring not matched)"}`);
+
   // ---- DMs
   const dm = (await api("POST", `/w/${ws.id}/dms`, { token: anaTok, body: { user_id: mikel.user.id } })).json.channel;
   const dm2 = (await api("POST", `/w/${ws.id}/dms`, { token: mikelTok, body: { user_id: ana2.user.id } })).json.channel;
@@ -296,7 +332,7 @@ async function main() {
 
   // ---- rate limit: 11th rapid message rejected
   const C = new Client("rate");
-  const rateUser = (await api("POST", "/auth/dev", { body: { handle: `rate_${tag}`, display_name: "Rate" } })).json;
+  const rateUser = (await devAuth(`rate_${tag}`, "Rate")).json;
   await api("POST", "/invites/redeem", { token: rateUser.access, body: { code: invite.code } });
   await C.connect(ws.id, rateUser.access);
   await C.wait((f) => f.t === "welcome");
