@@ -213,6 +213,36 @@ func runComposing() {
     } else { check("compose: mid-text accept keeps suffix", false) }
 }
 
+// MARK: slash commands
+
+func runSlash() {
+    func p(_ s: String) -> SlashCommand { SlashCommand.parse(s) }
+    check("slash: plain text", p("hello") == .plain("hello"))
+    check("slash: // escapes to literal", p("//me literal") == .plain("/me literal"))
+    check("slash: bare / is text", p("/") == .plain("/"))
+    check("slash: /me", p("/me waves") == .me("waves"))
+    check("slash: /me trims args", p("/me   waves ") == .me("waves"))
+    check("slash: case-insensitive name", p("/ME hi") == .me("hi"))
+    check("slash: /topic keeps spaces", p("/topic weekly sync") == .topic("weekly sync"))
+    check("slash: /away with reason", p("/away at lunch") == .away("at lunch"))
+    check("slash: /away bare", p("/away") == .away(""))
+    check("slash: /back", p("/back") == .back)
+    check("slash: /join strips #", p("/join #general") == .join("general"))
+    check("slash: /j alias", p("/j random") == .join("random"))
+    check("slash: /leave", p("/leave") == .leave)
+    check("slash: /part alias", p("/part") == .leave)
+    check("slash: /msg splits handle + text", p("/msg @ana hi there") == .dm(handle: "ana", text: "hi there"))
+    check("slash: /dm no text", p("/dm @mikel") == .dm(handle: "mikel", text: ""))
+    check("slash: /nick keeps spaces", p("/nick Cool Name") == .nick("Cool Name"))
+    check("slash: /whois strips @", p("/whois @ana") == .whois("ana"))
+    check("slash: /help", p("/help") == .help)
+    check("slash: unknown command", p("/frobnicate x") == .unknown("frobnicate"))
+    check("slash: shrug macro", p("/shrug").textMacro == "¯\\_(ツ)_/¯")
+    check("slash: shrug with text", p("/shrug ok").textMacro == "ok ¯\\_(ツ)_/¯")
+    check("slash: tableflip macro", p("/tableflip").textMacro == "(╯°□°)╯︵ ┻━┻")
+    check("slash: non-macro has none", p("/me x").textMacro == nil)
+}
+
 // MARK: frames
 
 func runFrames() {
@@ -242,6 +272,37 @@ func runFrames() {
     let bareUser = #"{"id":"U3","handle":"b","display_name":"B"}"#.data(using: .utf8)!
     let u3 = try? JSONDecoder().decode(User.self, from: bareUser)
     check("models: user decode defaults", u3?.bio == "" && u3?.avatar == nil && u3?.kind == "user")
+
+    // --- IRC layer frames
+    let meObj = try! JSONSerialization.jsonObject(
+        with: ClientFrame.msg(cid: "C", ch: "CH", body: "waves", thread: nil, kind: "me").encode()) as! [String: Any]
+    check("frames: msg kind=me encoded", meObj["kind"] as? String == "me")
+    let textObj = try! JSONSerialization.jsonObject(
+        with: ClientFrame.msg(cid: "C", ch: "CH", body: "hi", thread: nil).encode()) as! [String: Any]
+    check("frames: msg text omits kind", textObj["kind"] == nil)
+
+    let topicObj = try! JSONSerialization.jsonObject(
+        with: ClientFrame.topic(ch: "CH", topic: "weekly sync").encode()) as! [String: Any]
+    check("frames: topic encode",
+          topicObj["t"] as? String == "topic" && topicObj["topic"] as? String == "weekly sync")
+    let awayObj = try! JSONSerialization.jsonObject(
+        with: ClientFrame.away(reason: "lunch").encode()) as! [String: Any]
+    check("frames: away encode", awayObj["t"] as? String == "away" && awayObj["reason"] as? String == "lunch")
+
+    let awayJSON = #"{"t":"away","user":"U1","reason":"brb"}"#.data(using: .utf8)!
+    if case let .away(user, reason)? = ServerFrame.decode(awayJSON) {
+        check("frames: away decode", user == "U1" && reason == "brb")
+    } else { check("frames: away decode", false) }
+
+    let topicEv = #"{"t":"ev","ch":"C1","seq":5,"ev":{"k":"channel.topic","ch":"C1","topic":"weekly","by":"U2"}}"#.data(using: .utf8)!
+    if case let .ev(_, _, .channelTopic(ch, topic, by))? = ServerFrame.decode(topicEv) {
+        check("frames: channel.topic decode", ch == "C1" && topic == "weekly" && by == "U2")
+    } else { check("frames: channel.topic decode", false) }
+
+    let welcomeJSON = #"{"t":"welcome","you":{"id":"U1","handle":"a","display_name":"A"},"ws":{"id":"W","slug":"w","name":"W"},"members":[],"presence":["U1"],"away":{"U1":"lunch"},"channels":[],"missed":{}}"#.data(using: .utf8)!
+    if case let .welcome(w)? = ServerFrame.decode(welcomeJSON) {
+        check("frames: welcome away map", w.away["U1"] == "lunch")
+    } else { check("frames: welcome decode", false) }
 }
 
 // MARK: notification policy
@@ -287,6 +348,7 @@ runSendState()
 runDrafts()
 runEmojiRecents()
 runComposing()
+runSlash()
 runFrames()
 runNotificationPolicy()
 

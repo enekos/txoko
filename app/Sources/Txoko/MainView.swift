@@ -28,6 +28,8 @@ struct MainView: View {
         .sheet(isPresented: $model.showInvite) { InviteSheet() }
         .sheet(isPresented: $model.showJoinBrowser) { JoinBrowserSheet() }
         .sheet(isPresented: $model.searchOpen) { SearchSheet() }
+        .sheet(isPresented: $model.showSlashHelp) { SlashHelpSheet() }
+        .sheet(item: $model.whoisUser) { user in WhoisSheet(user: user) }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
             model.markVisibleRead()
         }
@@ -45,6 +47,14 @@ struct MainView: View {
     @ToolbarContentBuilder
     private var toolbarContent: some ToolbarContent {
         ToolbarItemGroup(placement: .automatic) {
+            Button {
+                model.compactMode.toggle()
+            } label: {
+                Label("Compact", systemImage: model.compactMode
+                      ? "rectangle.compress.vertical" : "rectangle.expand.vertical")
+            }
+            .help("IRC compact view — one line per message (⌘⇧I)")
+
             Button {
                 model.searchOpen = true
             } label: {
@@ -297,6 +307,59 @@ struct SearchSheet: View {
             return
         }
         model.jump(to: model.searchResults[selected])
+    }
+}
+
+/// `/help` — the slash-command reference.
+struct SlashHelpSheet: View {
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("Slash commands").font(.title2.bold())
+            Text("Type these at the start of the composer.")
+                .font(.callout).foregroundStyle(.secondary)
+            ScrollView {
+                VStack(alignment: .leading, spacing: 6) {
+                    ForEach(SlashCommand.catalog) { s in
+                        HStack(alignment: .firstTextBaseline, spacing: 8) {
+                            Text("/\(s.name) \(s.args)")
+                                .font(.callout.monospaced().weight(.medium))
+                                .frame(width: 170, alignment: .leading)
+                            Text(s.summary).font(.callout).foregroundStyle(.secondary)
+                            Spacer(minLength: 0)
+                        }
+                    }
+                }
+                .padding(.vertical, 2)
+            }
+            .frame(maxHeight: 320)
+            HStack {
+                Spacer()
+                Button("Done") { dismiss() }.keyboardShortcut(.defaultAction)
+            }
+        }
+        .padding(22)
+        .frame(width: 480)
+    }
+}
+
+/// `/whois @user` — the profile card as a dismissible sheet.
+struct WhoisSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    let user: User
+
+    var body: some View {
+        VStack(spacing: 0) {
+            ProfilePopover(user: user)
+            Divider()
+            HStack {
+                Spacer()
+                Button("Done") { dismiss() }.keyboardShortcut(.defaultAction)
+            }
+            .padding(12)
+        }
+        .frame(width: 320)
     }
 }
 

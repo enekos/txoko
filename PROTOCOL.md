@@ -104,24 +104,27 @@ One socket = one workspace. The client opens one socket per workspace it display
 ### Client → server frames
 ```
 {t:"hello", tok, cursors?: {"<ch_id>": <last_seen_seq>}}   // cursors → missed-event replay
-{t:"msg",    cid, ch, body, thread?}                        // idempotent on cid
+{t:"msg",    cid, ch, body, thread?, kind?}                 // idempotent on cid; kind: "text"(default)|"me"
 {t:"edit",   id, body}                                      // author only
 {t:"del",    id}                                            // author or admin/owner
 {t:"react",  id, emoji, on}                                 // emoji: single grapheme, ≤ 16 bytes
 {t:"typing", ch}                                            // client throttles ≥ 4 s
 {t:"cursor", ch, seq}                                       // read marker (monotonic, clamps)
+{t:"topic",  ch, topic}                                     // set channel topic (any member); ≤ 240, single line
+{t:"away",   reason}                                        // IRC /away; "" = back; ≤ 140, single line
 {t:"ping"}
 ```
 
 ### Server → client frames
 ```
 {t:"welcome", you, ws: {id, slug, name}, members: [user], presence: [user_id],
-  channels: [{...channel, member: bool, latest_seq, last_read_seq, unread, mentions}],
+  away: {"<user_id>": reason}, channels: [{...channel, member: bool, latest_seq, ...}],
   missed: {"<ch_id>": [ev]}}                                // replay for hello.cursors channels
 {t:"ack", cid, id, ch, seq, at}                             // your msg persisted
 {t:"ev", ch, seq, ev}                                       // persistent, ordered per channel
 {t:"typing", ch, user}                                      // ephemeral
 {t:"presence", join: [user_id], leave: [user_id]}           // ephemeral, coalesced ≥ 2 s
+{t:"away", user, reason}                                    // ephemeral; "" = back; cleared on disconnect
 {t:"pong"}
 {t:"err", code, message, cid?}                              // cid echoed for msg failures
 {t:"bye", code, reason}                                     // then close
@@ -138,7 +141,10 @@ One socket = one workspace. The client opens one socket per workspace it display
 {k:"member.leave", user_id, channel: ch_id}
 {k:"member.update", user}                  // profile changed; ch:"" seq:0 (workspace-scoped)
 {k:"cursor",       ch, seq}                // OWN cursor from another device; same-user sockets only
+{k:"channel.topic", ch, topic, by}         // topic set (broadcast to channel members)
 ```
+`msg` objects carry `kind`: `"text"` (default) or `"me"` — an IRC-style action ("* nick waves"),
+rendered as a single italic line. `kind` survives edit and REST backfill.
 Every `ev` frame carries the channel's `seq` at/after the event (persistent events on
 `messages` carry that message's seq; reactions/edits carry the *target message's* channel
 current max seq) — clients use `max(seq)` per channel for gap detection: if an incoming

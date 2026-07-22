@@ -87,13 +87,17 @@ struct ProfilePopover: View {
                         .font(.callout)
                         .foregroundStyle(.secondary)
                     if !user.isBot {
+                        let away = model.awayReason(user.id)
                         HStack(spacing: 5) {
                             Circle()
-                                .fill(online ? .green : Color(nsColor: .quaternaryLabelColor))
+                                .fill(!online ? Color(nsColor: .quaternaryLabelColor)
+                                      : (away != nil ? .orange : .green))
                                 .frame(width: 7, height: 7)
-                            Text(online ? "online" : "away")
+                            Text(!online ? "offline"
+                                 : (away.map { $0.isEmpty ? "away" : "away — \($0)" } ?? "online"))
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
+                                .lineLimit(1)
                         }
                     }
                 }

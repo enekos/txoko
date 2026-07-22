@@ -33,7 +33,7 @@ List / revoke: `GET /tokens`, `DELETE /tokens/:id` (session only).
 
 ## Posting messages over REST
 
-`POST /w/:ws/ch/:channel/messages` — body `{body, thread?, cid?}`:
+`POST /w/:ws/ch/:channel/messages` — body `{body, thread?, cid?, kind?}`:
 
 ```sh
 curl -X POST $BASE/api/v1/w/$WS/ch/$CH/messages \
@@ -45,6 +45,7 @@ curl -X POST $BASE/api/v1/w/$WS/ch/$CH/messages \
 - `body` is txoko-text (PROTOCOL §3), ≤ 8 KiB.
 - `cid` (client-generated ULID) makes the post idempotent — resending the
   same `cid` returns the original message instead of duplicating.
+- `kind` is `"text"` (default) or `"me"` — an IRC-style action message.
 - You must be a member of the channel. Rate limit: 10 messages / 10 s.
 
 ## Incoming webhooks
