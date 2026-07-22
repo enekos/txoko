@@ -1,8 +1,9 @@
 import Foundation
 
-/// Everything one workspace needs: socket lifecycle, welcome/event application to the
-/// local store, optimistic sends + outbox drain, gap-detection backfill.
-/// Headless — both the SwiftUI app and `txoko-selftest` drive it.
+/// Everything one workspace needs: the workspace socket (presence/away/directory)
+/// plus one channel socket per joined channel (messages/typing/cursors), welcome/
+/// event application to the local store, optimistic sends + outbox drain,
+/// gap-detection backfill. Headless — both the SwiftUI app and `txoko-selftest` drive it.
 public final class WorkspaceClient: @unchecked Sendable {
     public let wsId: String
     public let store: SQLiteStore
@@ -25,7 +26,8 @@ public final class WorkspaceClient: @unchecked Sendable {
 
     public var onChange: ((Change) -> Void)?
 
-    private let wsc: WSClient
+    private let wsc: WSClient                    // workspace socket
+    private var channelSockets: [String: WSClient] = [:]
     private var accessProvider: () async -> String
     private let lock = NSLock()
     private var presence: Set<String> = []
@@ -43,16 +45,14 @@ public final class WorkspaceClient: @unchecked Sendable {
         self.wsc = WSClient(base: api.base, wsId: wsId)
 
         wsc.helloProvider = { [weak self] in
-            guard let self else { return ("", [:]) }
-            let tok = await self.accessProvider()
-            return (tok, self.store.cursorSnapshot(self.wsId))
+            guard let self else { return ("", nil) }
+            return (await self.accessProvider(), nil)
         }
         wsc.handler = { [weak self] event in
             guard let self else { return }
             switch event {
             case .state(let s):
                 self.onChange?(.connection(s))
-                if case .connected = s { self.drainOutbox() }
             case .frame(let f):
                 self.apply(f)
             }
@@ -60,7 +60,14 @@ public final class WorkspaceClient: @unchecked Sendable {
     }
 
     public func connect() { wsc.connect() }
-    public func disconnect() { wsc.close() }
+    public func disconnect() {
+        wsc.close()
+        lock.lock()
+        let sockets = Array(channelSockets.values)
+        channelSockets.removeAll()
+        lock.unlock()
+        for s in sockets { s.close() }
+    }
 
     public var currentPresence: Set<String> {
         lock.lock(); defer { lock.unlock() }
@@ -71,6 +78,58 @@ public final class WorkspaceClient: @unchecked Sendable {
     public var currentAway: [String: String] {
         lock.lock(); defer { lock.unlock() }
         return awayReasons
+    }
+
+    // MARK: - channel sockets
+
+    /// The live socket for a channel, creating + connecting one when missing.
+    /// Frames sent before the socket is up are dropped, but every send path
+    /// persists to the outbox first, and the socket drains on .connected.
+    private func channelSocket(_ ch: String) -> WSClient {
+        lock.lock()
+        if let s = channelSockets[ch] { lock.unlock(); return s }
+        let s = WSClient(base: api.base, wsId: wsId, chId: ch)
+        channelSockets[ch] = s
+        lock.unlock()
+
+        s.helloProvider = { [weak self] in
+            guard let self else { return ("", nil) }
+            let tok = await self.accessProvider()
+            let cursor = self.store.cursorSnapshot(self.wsId)[ch]
+            return (tok, cursor)
+        }
+        s.handler = { [weak self] event in
+            guard let self else { return }
+            switch event {
+            case .state(let state):
+                if case .connected = state { self.drainOutbox(ch: ch) }
+            case .frame(let f):
+                if case let .bye(code, _) = f, code == 4003 {
+                    // Membership revoked server-side — drop the dead socket.
+                    self.dropChannelSocket(ch)
+                }
+                self.apply(f)
+            }
+        }
+        s.connect()
+        return s
+    }
+
+    private func dropChannelSocket(_ ch: String) {
+        lock.lock()
+        let s = channelSockets.removeValue(forKey: ch)
+        lock.unlock()
+        s?.close()
+    }
+
+    /// Reconcile channel sockets with the membership set from a workspace welcome.
+    private func syncChannelSockets(_ channels: [Channel]) {
+        let memberIds = Set(channels.filter { $0.member == true }.map(\.id))
+        lock.lock()
+        let stale = channelSockets.keys.filter { !memberIds.contains($0) }
+        lock.unlock()
+        for ch in stale { dropChannelSocket(ch) }
+        for ch in memberIds { _ = channelSocket(ch) }
     }
 
     // MARK: - sending
@@ -86,7 +145,7 @@ public final class WorkspaceClient: @unchecked Sendable {
                                   author: you.id, kind: kind, body: body, thread: thread, at: now)
         store.upsertMessage(wsId, provisional, state: .sending, cid: cid)
         store.enqueueOutbox(cid: cid, ws: wsId, ch: ch, body: body, thread: thread, kind: kind)
-        wsc.send(.msg(cid: cid, ch: ch, body: body, thread: thread, kind: kind))
+        channelSocket(ch).send(.msg(cid: cid, ch: ch, body: body, thread: thread, kind: kind))
         onChange?(.messages(ch: ch))
         return cid
     }
@@ -94,40 +153,40 @@ public final class WorkspaceClient: @unchecked Sendable {
     public func retry(cid: String) {
         for item in store.pendingOutbox(wsId) where item.cid == cid {
             store.markSending(wsId, cid: item.cid)
-            wsc.send(.msg(cid: item.cid, ch: item.ch, body: item.body, thread: item.thread, kind: item.kind))
+            channelSocket(item.ch).send(.msg(cid: item.cid, ch: item.ch, body: item.body, thread: item.thread, kind: item.kind))
             onChange?(.messages(ch: item.ch))
         }
     }
 
     /// IRC `/topic`: set the channel topic (broadcast back as a channel.topic event).
-    public func setTopic(ch: String, topic: String) { wsc.send(.topic(ch: ch, topic: topic)) }
+    public func setTopic(ch: String, topic: String) { channelSocket(ch).send(.topic(ch: ch, topic: topic)) }
 
-    /// IRC `/away`: mark self away with a reason (empty = back).
+    /// IRC `/away`: mark self away with a reason (empty = back). Workspace scope.
     public func setAway(reason: String) { wsc.send(.away(reason: reason)) }
 
     public func edit(id: String, ch: String, body: String) {
         store.applyEdit(wsId, id: id, body: body, editedAt: Int64(Date().timeIntervalSince1970 * 1000))
-        wsc.send(.edit(id: id, body: body))
+        channelSocket(ch).send(.edit(id: id, body: body))
         onChange?(.messages(ch: ch))
     }
 
     public func delete(id: String, ch: String) {
         store.applyDelete(wsId, id: id)
-        wsc.send(.del(id: id))
+        channelSocket(ch).send(.del(id: id))
         onChange?(.messages(ch: ch))
     }
 
     public func react(id: String, ch: String, emoji: String, on: Bool) {
         store.applyReaction(wsId, id: id, user: you.id, emoji: emoji, on: on)
-        wsc.send(.react(id: id, emoji: emoji, on: on))
+        channelSocket(ch).send(.react(id: id, emoji: emoji, on: on))
         onChange?(.messages(ch: ch))
     }
 
-    public func typing(ch: String) { wsc.send(.typing(ch: ch)) }
+    public func typing(ch: String) { channelSocket(ch).send(.typing(ch: ch)) }
 
     public func markRead(ch: String, seq: Int64) {
         store.setChannelRead(wsId, ch: ch, seq: seq)
-        wsc.send(.cursor(ch: ch, seq: seq))
+        channelSocket(ch).send(.cursor(ch: ch, seq: seq))
         onChange?(.channels)
     }
 
@@ -152,20 +211,21 @@ public final class WorkspaceClient: @unchecked Sendable {
             awayReasons = w.away
             for c in w.channels { knownMax[c.id] = max(knownMax[c.id] ?? 0, c.latest_seq ?? 0) }
             lock.unlock()
-            for (ch, events) in w.missed {
-                for ev in events { applyEvent(ch: ch, seq: nil, ev, live: false) }
-            }
-            // Missed replay may still have holes (e.g. long offline) — verify against latest_seq.
-            for c in w.channels {
-                let local = store.maxSeq(wsId, ch: c.id)
-                if let latest = c.latest_seq, latest > local {
-                    backfill(ch: c.id, after: local)
-                }
-            }
+            // Channel sockets carry the message traffic from here on.
+            syncChannelSockets(w.channels)
             onChange?(.members)
             onChange?(.channels)
             onChange?(.presence(currentPresence))
             onChange?(.away(currentAway))
+
+        case .channelWelcome(let w):
+            lock.lock(); knownMax[w.ch] = max(knownMax[w.ch] ?? 0, w.latestSeq); lock.unlock()
+            for ev in w.missed { applyEvent(ch: w.ch, seq: nil, ev, live: false) }
+            // Missed replay may still have holes (e.g. long offline) — verify
+            // against latest_seq.
+            let local = store.maxSeq(wsId, ch: w.ch)
+            if w.latestSeq > local { backfill(ch: w.ch, after: local) }
+            onChange?(.channels)
 
         case let .ack(cid, id, ch, seq, at):
             store.resolveAck(wsId, cid: cid, id: id, seq: seq, at: at)
@@ -235,11 +295,14 @@ public final class WorkspaceClient: @unchecked Sendable {
             onChange?(.messages(ch: ch))
         case .channelNew(let c):
             store.upsertChannels(wsId, [c])
+            if c.member == true { _ = channelSocket(c.id) }
             onChange?(.channels)
-        case let .memberJoin(user, _):
+        case let .memberJoin(user, channel):
             store.upsertUsers(wsId, [user])
+            if user.id == you.id { _ = channelSocket(channel) }
             onChange?(.members)
-        case .memberLeave:
+        case let .memberLeave(userId, channel):
+            if userId == you.id { dropChannelSocket(channel) }
             onChange?(.members)
         case let .memberUpdate(user):
             store.upsertUsers(wsId, [user])
@@ -283,13 +346,13 @@ public final class WorkspaceClient: @unchecked Sendable {
         return f()
     }
 
-    private func drainOutbox() {
-        var touched = Set<String>()
-        for item in store.pendingOutbox(wsId) {
+    private func drainOutbox(ch: String) {
+        var touched = false
+        for item in store.pendingOutbox(wsId) where item.ch == ch {
             store.markSending(wsId, cid: item.cid)
-            wsc.send(.msg(cid: item.cid, ch: item.ch, body: item.body, thread: item.thread, kind: item.kind))
-            touched.insert(item.ch)
+            channelSocket(ch).send(.msg(cid: item.cid, ch: item.ch, body: item.body, thread: item.thread, kind: item.kind))
+            touched = true
         }
-        for ch in touched { onChange?(.messages(ch: ch)) }
+        if touched { onChange?(.messages(ch: ch)) }
     }
 }

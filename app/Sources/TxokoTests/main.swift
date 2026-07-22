@@ -246,9 +246,19 @@ func runSlash() {
 // MARK: frames
 
 func runFrames() {
-    let hello = ClientFrame.hello(tok: "T", cursors: ["C1": 5])
+    let hello = ClientFrame.hello(tok: "T", cursor: 5)
     let obj = try! JSONSerialization.jsonObject(with: hello.encode()) as! [String: Any]
-    check("frames: hello encode", obj["t"] as? String == "hello" && (obj["cursors"] as? [String: Any])?.count == 1)
+    check("frames: hello encode", obj["t"] as? String == "hello" && (obj["cursor"] as? Int) == 5)
+    let helloWs = ClientFrame.hello(tok: "T")
+    let objWs = try! JSONSerialization.jsonObject(with: helloWs.encode()) as! [String: Any]
+    check("frames: workspace hello has no cursor", objWs["cursor"] == nil)
+
+    let chWelcome = #"{"t":"welcome","ch":"C1","latest_seq":9,"last_read_seq":4,"missed":[{"k":"message.new","msg":{"id":"M9","ch":"C1","seq":9,"author":"U1","kind":"text","body":"hi","at":1,"reactions":[],"mentions":[]}}]}"#.data(using: .utf8)!
+    if case let .channelWelcome(w)? = ServerFrame.decode(chWelcome) {
+        var gotBody = false
+        if case let .messageNew(m) = w.missed.first { gotBody = m.body == "hi" }
+        check("frames: channel welcome decode", w.ch == "C1" && w.latestSeq == 9 && w.lastReadSeq == 4 && gotBody)
+    } else { check("frames: channel welcome decode", false) }
 
     let ackJSON = #"{"t":"ack","cid":"X","id":"M1","ch":"C1","seq":7,"at":123}"#.data(using: .utf8)!
     if case let .ack(cid, id, ch, seq, at)? = ServerFrame.decode(ackJSON) {

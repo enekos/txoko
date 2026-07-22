@@ -3,7 +3,7 @@ import Foundation
 /// WS frames per PROTOCOL.md §2. Client frames encode; server frames decode.
 
 public enum ClientFrame: Sendable {
-    case hello(tok: String, cursors: [String: Int64]?)
+    case hello(tok: String, cursor: Int64? = nil)
     case msg(cid: String, ch: String, body: String, thread: String?, kind: String = "text")
     case edit(id: String, body: String)
     case del(id: String)
@@ -17,9 +17,9 @@ public enum ClientFrame: Sendable {
     public func encode() -> Data {
         var o: [String: Any] = [:]
         switch self {
-        case let .hello(tok, cursors):
+        case let .hello(tok, cursor):
             o = ["t": "hello", "tok": tok]
-            if let cursors, !cursors.isEmpty { o["cursors"] = cursors }
+            if let cursor { o["cursor"] = cursor }
         case let .msg(cid, ch, body, thread, kind):
             o = ["t": "msg", "cid": cid, "ch": ch, "body": body]
             if let thread { o["thread"] = thread }
@@ -112,8 +112,16 @@ public enum ServerEvent: Sendable {
     }
 }
 
+public struct ChannelWelcome: Sendable {
+    public var ch: String
+    public var latestSeq: Int64
+    public var lastReadSeq: Int64
+    public var missed: [ServerEvent]
+}
+
 public enum ServerFrame: Sendable {
     case welcome(WelcomePayload)
+    case channelWelcome(ChannelWelcome)
     case ack(cid: String, id: String, ch: String, seq: Int64, at: Int64)
     case ev(ch: String, seq: Int64, event: ServerEvent)
     case typing(ch: String, user: String)
@@ -128,6 +136,18 @@ public enum ServerFrame: Sendable {
               let o = any as? [String: Any], let t = o["t"] as? String else { return nil }
         switch t {
         case "welcome":
+            // Channel welcome (v2 channel socket): {ch, latest_seq, last_read_seq, missed}.
+            if o["ws"] == nil, let ch = o["ch"] as? String {
+                var missed: [ServerEvent] = []
+                if let arr = o["missed"] as? [[String: Any]] {
+                    missed = arr.compactMap { ($0["ev"] as? [String: Any]).flatMap(ServerEvent.decode) ?? ServerEvent.decode($0) }
+                }
+                return .channelWelcome(ChannelWelcome(
+                    ch: ch,
+                    latestSeq: (o["latest_seq"] as? NSNumber)?.int64Value ?? 0,
+                    lastReadSeq: (o["last_read_seq"] as? NSNumber)?.int64Value ?? 0,
+                    missed: missed))
+            }
             func users(_ key: String) -> [User] {
                 guard let arr = o[key] as? [[String: Any]] else { return [] }
                 return arr.compactMap { d in
