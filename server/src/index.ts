@@ -1,13 +1,19 @@
 // txoko gate Worker: auth against D1, membership checks, forwards workspace
-// traffic to the WorkspaceHub DO with trusted identity headers (PROTOCOL §1).
+// traffic to the WorkspaceHub DO and channel traffic to per-channel ChannelHub
+// DOs with trusted identity headers (PROTOCOL v2 §1). History reads are cached
+// at the edge; webhook delivery drains through a Queue.
 
 import { ulid, sha256hex, sha256hexBytes, randomToken, json, err, now } from "./util.ts";
 import { signAccess, verifyAccess } from "./tokens.ts";
 export { WorkspaceHub } from "./hub.ts";
+export { ChannelHub } from "./channel.ts";
 
 export interface Env {
   DB: D1Database;
   HUB: DurableObjectNamespace;
+  CHANNELS: DurableObjectNamespace;
+  /** Webhook delivery queue. When absent (bare dev), hooks post synchronously. */
+  HOOKS?: Queue<HookDelivery>;
   DEV_AUTH: string;
   /** When set (non-empty), POST /auth/dev requires a matching `secret` body field. */
   DEV_AUTH_SECRET?: string;
@@ -135,21 +141,49 @@ function hub(env: Env, ws: string): DurableObjectStub {
   return env.HUB.get(env.HUB.idFromName(ws));
 }
 
-/** Forward to the workspace DO with trusted identity headers. */
-function forward(env: Env, ws: string, req: Request, path: string, me: Identity, role: string): Promise<Response> {
+function channelHub(env: Env, ws: string, ch: string): DurableObjectStub {
+  return env.CHANNELS.get(env.CHANNELS.idFromName(`${ws}:${ch}`));
+}
+
+/** Forward to a DO with trusted identity headers. */
+function forwardTo(stub: DurableObjectStub, req: Request, path: string, me: Identity, role: string, base: string): Promise<Response> {
   const url = new URL(req.url);
-  const target = new URL(`https://hub${path}`);
+  const target = new URL(`${base}${path}`);
   target.search = url.search;
   const headers = new Headers(req.headers);
   headers.set("X-Txoko-User", me.id);
   headers.set("X-Txoko-Handle", me.handle);
   headers.set("X-Txoko-Display", me.display_name);
   headers.set("X-Txoko-Role", role);
-  return hub(env, ws).fetch(new Request(target, { method: req.method, headers, body: req.body }));
+  return stub.fetch(new Request(target, { method: req.method, headers, body: req.body }));
 }
 
+/** Webhook delivery payload drained by the queue consumer. */
+interface HookDelivery {
+  ws: string;
+  channel: string;
+  bot: { id: string; handle: string };
+  text: string;
+  cid?: string;
+}
+
+async function deliverHook(env: Env, d: HookDelivery): Promise<Response> {
+  return channelHub(env, d.ws, d.channel).fetch(new Request("https://ch/messages", {
+    method: "POST",
+    headers: {
+      "X-Txoko-User": d.bot.id,
+      "X-Txoko-Handle": d.bot.handle,
+      "X-Txoko-Display": d.bot.handle,
+      "X-Txoko-Role": "bot",
+    },
+    body: JSON.stringify({ body: d.text, ...(d.cid ? { cid: d.cid } : {}) }),
+  }));
+}
+
+const MAX_MEMBERS = 500; // usage guard: one workspace cannot exceed team scale
+
 export default {
-  async fetch(req: Request, env: Env): Promise<Response> {
+  async fetch(req: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
     const url = new URL(req.url);
     const p = url.pathname;
     if (!p.startsWith("/api/v1/")) return err(404, "not_found", "unknown path");
@@ -219,11 +253,17 @@ export default {
         return json({ ok: true });
       }
 
-      // WS upgrade is forwarded unauthenticated — the DO authenticates the hello
-      // frame itself (native WS clients cannot set an Authorization header).
+      // WS upgrades are forwarded unauthenticated — each DO authenticates the
+      // hello frame itself (native WS clients cannot set an Authorization header).
+      // Workspace socket: /w/:ws/ws → WorkspaceHub.
+      // Channel socket:   /w/:ws/ch/:ch/ws → that channel's ChannelHub.
       if (seg[0] === "w" && seg.length === 3 && seg[2] === "ws" && req.method === "GET" &&
           req.headers.get("upgrade")?.toLowerCase() === "websocket") {
         return hub(env, seg[1]).fetch(req);
+      }
+      if (seg[0] === "w" && seg.length === 5 && seg[2] === "ch" && seg[4] === "ws" && req.method === "GET" &&
+          req.headers.get("upgrade")?.toLowerCase() === "websocket") {
+        return channelHub(env, seg[1], seg[3]).fetch(req);
       }
 
       // Incoming webhook ingest: Bearer whk_… (or {token} in the body), posts
@@ -244,21 +284,21 @@ export default {
         }
         const bot = await loadUser(env, wh.bot_user_id);
         if (!bot) return err(500, "internal", "webhook bot user missing");
-        // Identity headers stay ASCII-safe (handle); the DO renders display
-        // names from its members mirror, not from these headers.
-        return hub(env, wh.workspace_id).fetch(new Request(`https://hub/ch/${wh.channel_id}/messages`, {
-          method: "POST",
-          headers: {
-            "X-Txoko-User": bot.id,
-            "X-Txoko-Handle": bot.handle,
-            "X-Txoko-Display": bot.handle,
-            "X-Txoko-Role": "bot",
-          },
-          body: JSON.stringify({
-            body: String(b.text ?? ""),
-            ...(typeof b.cid === "string" && b.cid ? { cid: b.cid } : {}),
-          }),
-        }));
+        const delivery: HookDelivery = {
+          ws: wh.workspace_id,
+          channel: wh.channel_id,
+          bot: { id: bot.id, handle: bot.handle },
+          text: String(b.text ?? ""),
+          ...(typeof b.cid === "string" && b.cid ? { cid: b.cid } : {}),
+        };
+        // Queued delivery: the ingest POST stays fast and DO hibernation or
+        // burst load is absorbed by the queue (retries with backoff). Falls
+        // back to synchronous delivery when no queue is bound (bare dev).
+        if (env.HOOKS) {
+          await env.HOOKS.send(delivery);
+          return json({ ok: true, queued: true }, 202);
+        }
+        return deliverHook(env, delivery);
       }
 
       // ---- authenticated
@@ -415,6 +455,12 @@ export default {
         }
         const already = await membership(env, inv.workspace_id, me.id);
         if (!already) {
+          const count = await env.DB.prepare(
+            "SELECT COUNT(*) AS n FROM memberships WHERE workspace_id = ?")
+            .bind(inv.workspace_id).first<{ n: number }>();
+          if ((count?.n ?? 0) >= MAX_MEMBERS) {
+            return err(403, "workspace_full", `workspace member cap (${MAX_MEMBERS}) reached`);
+          }
           await env.DB.batch([
             env.DB.prepare("INSERT INTO memberships (workspace_id, user_id, role, created_at) VALUES (?,?,?,?)")
               .bind(inv.workspace_id, me.id, "member", now()),
@@ -501,19 +547,60 @@ export default {
           return json({ ok: true });
         }
 
-        const allowed =
-          (rest.startsWith("/ch/") && req.method === "GET") ||   // messages page
-          (rest.startsWith("/ch/") && req.method === "POST") ||  // join/leave/members
+        const msgPath = rest.match(/^\/ch\/([A-Z0-9]+)\/messages$/);
+        if (msgPath && req.method === "GET") {
+          // History pages with before_seq are immutable except rare edits —
+          // absorb them at the edge (60 s) instead of hitting the channel DO.
+          const before = url.searchParams.get("before_seq");
+          if (before !== null) {
+            const key = new Request(
+              `https://txoko.cache/w/${ws}/ch/${msgPath[1]}/messages?before_seq=${before}` +
+              `&limit=${url.searchParams.get("limit") ?? "50"}&u=${me.id}`);
+            const cached = await caches.default.match(key);
+            if (cached) return cached;
+            const res = await forwardTo(channelHub(env, ws, msgPath[1]), req, "/messages", me, role, "https://ch");
+            if (res.ok) {
+              const toCache = new Response(res.clone().body, res);
+              // The cache key carries the user id, so `public` is safe here —
+              // and required: caches.default refuses `private` responses.
+              toCache.headers.set("cache-control", "public, max-age=60");
+              ctx.waitUntil(caches.default.put(key, toCache));
+            }
+            return res;
+          }
+          return forwardTo(channelHub(env, ws, msgPath[1]), req, "/messages", me, role, "https://ch");
+        }
+        if (msgPath && req.method === "POST") {
+          return forwardTo(channelHub(env, ws, msgPath[1]), req, "/messages", me, role, "https://ch");
+        }
+
+        const chOp = rest.match(/^\/ch\/[A-Z0-9]+\/(join|leave|members)$/);
+        const hubRoute =
+          (chOp && req.method === "POST") ||
           (rest === "/search" && req.method === "GET") ||
           (rest === "/channels" && req.method === "POST") ||
           (rest === "/dms" && req.method === "POST");
-        if (!allowed) return err(404, "not_found", "unknown workspace route");
-        return forward(env, ws, req, rest, me, role);
+        if (!hubRoute) return err(404, "not_found", "unknown workspace route");
+        return forwardTo(hub(env, ws), req, rest, me, role, "https://hub");
       }
 
       return err(404, "not_found", "unknown route");
     } catch (e) {
       return err(500, "internal", e instanceof Error ? e.message : "error");
+    }
+  },
+
+  /// Webhook delivery drain: post each queued hook into its ChannelHub as the
+  /// bot user. Failures (DO cold start, transient errors) retry via the queue.
+  async queue(batch: MessageBatch<unknown>, env: Env): Promise<void> {
+    for (const msg of batch.messages) {
+      try {
+        const res = await deliverHook(env, msg.body as HookDelivery);
+        if (!res.ok && res.status >= 500) msg.retry();
+        else msg.ack(); // 4xx = permanently undeliverable (bad body, not a member)
+      } catch {
+        msg.retry();
+      }
     }
   },
 } satisfies ExportedHandler<Env>;

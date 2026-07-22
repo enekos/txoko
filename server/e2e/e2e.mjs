@@ -4,6 +4,9 @@
 //   E2E_PORT=8799 node e2e/e2e.mjs            # local, but on another port
 //   E2E_BASE=https://txoko.<acct>.workers.dev E2E_SECRET=<instance key> node e2e/e2e.mjs
 //     → remote: no boot/teardown/migrations; https→wss; passes `secret` to /auth/dev.
+//
+// PROTOCOL v2: one workspace socket (/w/:ws/ws — presence/away/directory) plus
+// one channel socket per joined channel (/w/:ws/ch/:ch/ws — messages/typing/etc).
 
 import { spawn, execSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
@@ -46,14 +49,14 @@ class Client {
     this.waiters = [];
     this.closed = null;
   }
-  connect(wsId, token, cursors) {
+  connect(path, hello) {
     return new Promise((resolve, reject) => {
-      this.ws = new WebSocket(`${WS_BASE}/api/v1/w/${wsId}/ws`);
+      this.ws = new WebSocket(`${WS_BASE}/api/v1${path}`);
       this.ws.onopen = () => {
-        this.ws.send(JSON.stringify({ t: "hello", tok: token, ...(cursors ? { cursors } : {}) }));
+        this.ws.send(JSON.stringify(hello));
         resolve();
       };
-      this.ws.onerror = (e) => reject(new Error(`ws error for ${this.name}`));
+      this.ws.onerror = () => reject(new Error(`ws error for ${this.name}`));
       this.ws.onclose = (e) => { this.closed = { code: e.code, reason: e.reason }; };
       this.ws.onmessage = (m) => {
         const f = JSON.parse(m.data);
@@ -148,11 +151,9 @@ async function main() {
 
   // health
   const health = await api("GET", "/health");
-  check("health", health.status === 200 && health.json.ok === true && health.json.proto === 1);
+  check("health", health.status === 200 && health.json.ok === true && health.json.proto === 2);
 
   // ---- auth
-  // dev-auth gate: DEV_AUTH_SECRET set (deployed) → wrong secret is 403 bad_instance_key;
-  // unset (local default) → the extra field is ignored and login works unchanged.
   const gateProbe = await api("POST", "/auth/dev",
     { body: { handle: `gate_${tag}`, display_name: "Gate", secret: "definitely-wrong" } });
   if (DEV_SECRET) {
@@ -171,15 +172,12 @@ async function main() {
   check("auth: refresh rotates", rot.status === 200 && rot.json.refresh && rot.json.refresh !== ana.refresh);
   const reuse = await api("POST", "/auth/refresh", { body: { refresh: ana.refresh } });
   check("auth: refresh reuse → 401 token_reuse", reuse.status === 401 && reuse.json.error?.code === "token_reuse");
-  // family revoked → even the rotated token is now dead
   const afterRevoke = await api("POST", "/auth/refresh", { body: { refresh: rot.json.refresh } });
   check("auth: family revoked after reuse", afterRevoke.status === 401);
-  // get ana a fresh session
   const ana2 = (await devAuth(`ana_${tag}`, "Ana")).json;
   const anaTok = ana2.access;
   const mikelTok = mikel.access;
 
-  // bad token rejected on REST
   const bad = await api("GET", "/me", { token: "t1.AAAA.BBBB" });
   check("auth: bad access token → 401", bad.status === 401);
 
@@ -196,16 +194,17 @@ async function main() {
   const meMikel = (await api("GET", "/me", { token: mikelTok })).json;
   check("me: mikel sees workspace", meMikel.workspaces.some((w) => w.id === ws.id));
 
-  // membership required for /w/*
   const outsider = (await devAuth(`evil_${tag}`, "Evil")).json;
   const denied = await api("GET", `/w/${ws.id}/search?q=hello`, { token: outsider.access });
   check("gate: non-member blocked from workspace routes", denied.status === 403);
 
-  // ---- WS: connect both
-  const A = new Client("ana");
-  const B = new Client("mikel");
-  await A.connect(ws.id, anaTok);
-  await B.connect(ws.id, mikelTok);
+  // ---- workspace sockets: connect both
+  const wsPath = `/w/${ws.id}/ws`;
+  const chPath = (ch) => `/w/${ws.id}/ch/${ch}/ws`;
+  const A = new Client("ana-ws");
+  const B = new Client("mikel-ws");
+  await A.connect(wsPath, { t: "hello", tok: anaTok });
+  await B.connect(wsPath, { t: "hello", tok: mikelTok });
   const welcomeA = await A.wait((f) => f.t === "welcome");
   const welcomeB = await B.wait((f) => f.t === "welcome");
   check("ws: welcomes received", !!welcomeA && !!welcomeB);
@@ -214,79 +213,97 @@ async function main() {
   check("welcome: mikel is member of #general (invite auto-join)",
     welcomeB.channels.find((c) => c.name === "general")?.member === true);
   check("welcome: members listed", welcomeA.members.length >= 2);
+  check("welcome v2: no missed replay on workspace socket",
+    welcomeA.missed && Object.keys(welcomeA.missed).length === 0);
 
-  // presence: B should see A (A connected first, might be in welcome presence or a diff)
   const presenceOK = welcomeB.presence.includes(ana2.user.id) ||
     await B.wait((f) => f.t === "presence" && f.join?.includes(ana2.user.id), 3000).then(() => true).catch(() => false);
   check("presence: B sees A online", presenceOK);
 
+  // ---- channel sockets: both join #general
+  const chA = new Client("ana#general");
+  const chB = new Client("mikel#general");
+  await chA.connect(chPath(general.id), { t: "hello", tok: anaTok });
+  await chB.connect(chPath(general.id), { t: "hello", tok: mikelTok });
+  const cwA = await chA.wait((f) => f.t === "welcome");
+  check("channel ws: welcome carries channel state",
+    cwA.ch === general.id && typeof cwA.latest_seq === "number");
+  await chB.wait((f) => f.t === "welcome");
+
+  // channel-scoped frames are rejected on the workspace socket
+  A.send({ t: "msg", cid: "CIDWRONG", ch: general.id, body: "wrong socket" });
+  const wrongSock = await A.wait((f) => f.t === "err" && f.code === "wrong_socket");
+  check("v2: msg on workspace socket → err wrong_socket", !!wrongSock);
+
   // ---- messaging
-  A.send({ t: "msg", cid: "CIDA1", ch: general.id, body: `kaixo mundua @mikel_${tag}` });
-  const ack1 = await A.wait((f) => f.t === "ack" && f.cid === "CIDA1");
+  chA.send({ t: "msg", cid: "CIDA1", ch: general.id, body: `kaixo mundua @mikel_${tag}` });
+  const ack1 = await chA.wait((f) => f.t === "ack" && f.cid === "CIDA1");
   check("msg: ack with seq 1", ack1.seq === 1 && !!ack1.id);
-  const evB = await B.wait((f) => f.t === "ev" && f.ev?.k === "message.new" && f.ev.msg.body.includes("kaixo"));
+  const evB = await chB.wait((f) => f.t === "ev" && f.ev?.k === "message.new" && f.ev.msg.body.includes("kaixo"));
   check("msg: delivered to B", evB.ev.msg.author === ana2.user.id);
   check("msg: mentions extracted", Array.isArray(evB.ev.msg.mentions) && evB.ev.msg.mentions.includes(mikel.user.id));
 
-  // idempotency: resend same cid → same ack
-  A.send({ t: "msg", cid: "CIDA1", ch: general.id, body: "kaixo mundua (dup)" });
-  const ackDup = await A.wait((f) => f.t === "ack" && f.cid === "CIDA1" && f.seq === 1, 4000);
+  chA.send({ t: "msg", cid: "CIDA1", ch: general.id, body: "kaixo mundua (dup)" });
+  const ackDup = await chA.wait((f) => f.t === "ack" && f.cid === "CIDA1" && f.seq === 1, 4000);
   check("msg: cid resend returns original ack", ackDup.id === ack1.id);
 
   // ordering: 5 rapid → B receives seq 2..6 in order
-  for (let i = 1; i <= 5; i++) A.send({ t: "msg", cid: `CIDN${i}`, ch: general.id, body: `n-${i}` });
-  await B.wait((f) => f.t === "ev" && f.ev?.k === "message.new" && f.ev.msg.body === "n-5");
-  const seqs = B.frames.filter((f) => f.t === "ev" && f.ev?.k === "message.new" && f.ev.msg.body.startsWith("n-"))
+  for (let i = 1; i <= 5; i++) chA.send({ t: "msg", cid: `CIDN${i}`, ch: general.id, body: `n-${i}` });
+  await chB.wait((f) => f.t === "ev" && f.ev?.k === "message.new" && f.ev.msg.body === "n-5");
+  const seqs = chB.frames.filter((f) => f.t === "ev" && f.ev?.k === "message.new" && f.ev.msg.body.startsWith("n-"))
     .map((f) => f.ev.msg.seq);
   check("order: seq 2..6 strictly increasing", JSON.stringify(seqs) === JSON.stringify([2, 3, 4, 5, 6]), JSON.stringify(seqs));
 
   // edit / delete propagate
-  A.send({ t: "edit", id: ack1.id, body: "kaixo edited" });
-  const evEdit = await B.wait((f) => f.t === "ev" && f.ev?.k === "message.edit" && f.ev.id === ack1.id);
+  chA.send({ t: "edit", id: ack1.id, body: "kaixo edited" });
+  const evEdit = await chB.wait((f) => f.t === "ev" && f.ev?.k === "message.edit" && f.ev.id === ack1.id);
   check("edit: propagates", evEdit.ev.body === "kaixo edited");
-  const ackN1 = await A.wait((f) => f.t === "ack" && f.cid === "CIDN1");
-  A.send({ t: "del", id: ackN1.id });
-  await B.wait((f) => f.t === "ev" && f.ev?.k === "message.del" && f.ev.id === ackN1.id);
+  const ackN1 = await chA.wait((f) => f.t === "ack" && f.cid === "CIDN1");
+  chA.send({ t: "del", id: ackN1.id });
+  await chB.wait((f) => f.t === "ev" && f.ev?.k === "message.del" && f.ev.id === ackN1.id);
   check("del: propagates", true);
 
-  // B cannot edit A's message
-  B.send({ t: "edit", id: ack1.id, body: "hijacked" });
-  const editErr = await B.wait((f) => f.t === "err" && f.code === "forbidden");
+  chB.send({ t: "edit", id: ack1.id, body: "hijacked" });
+  const editErr = await chB.wait((f) => f.t === "err" && f.code === "forbidden");
   check("edit: author-only enforced", !!editErr);
 
   // reactions
-  B.send({ t: "react", id: ack1.id, emoji: "🔥", on: true });
-  const evReact = await A.wait((f) => f.t === "ev" && f.ev?.k === "reaction" && f.ev.id === ack1.id);
+  chB.send({ t: "react", id: ack1.id, emoji: "🔥", on: true });
+  const evReact = await chA.wait((f) => f.t === "ev" && f.ev?.k === "reaction" && f.ev.id === ack1.id);
   check("react: propagates", evReact.ev.emoji === "🔥" && evReact.ev.on === true);
 
-  // typing (B types, A hears; coalesced server-side)
-  B.send({ t: "typing", ch: general.id });
-  const typingA = await A.wait((f) => f.t === "typing" && f.ch === general.id);
+  // typing
+  chB.send({ t: "typing", ch: general.id });
+  const typingA = await chA.wait((f) => f.t === "typing" && f.ch === general.id);
   check("typing: forwarded", typingA.user === mikel.user.id);
 
-  // cursor: A's second device gets the echo
-  const A2 = new Client("ana-2nd");
-  await A2.connect(ws.id, anaTok);
-  await A2.wait((f) => f.t === "welcome");
-  A.send({ t: "cursor", ch: general.id, seq: 6 });
-  const cursorEcho = await A2.wait((f) => f.t === "ev" && f.ev?.k === "cursor" && f.ev.seq === 6);
+  // cursor: ana's second channel socket gets the echo
+  const chA2 = new Client("ana#general-2nd");
+  await chA2.connect(chPath(general.id), { t: "hello", tok: anaTok });
+  await chA2.wait((f) => f.t === "welcome");
+  chA.send({ t: "cursor", ch: general.id, seq: 6 });
+  const cursorEcho = await chA2.wait((f) => f.t === "ev" && f.ev?.k === "cursor" && f.ev.seq === 6);
   check("cursor: echoes to same-user other device", cursorEcho.ch === general.id);
-  A2.close();
+  chA2.close();
 
-  // ---- offline + resume
-  B.close();
+  // ---- offline + resume (channel-socket cursor → missed replay)
+  chB.close();
   await sleep(400);
-  for (let i = 1; i <= 3; i++) A.send({ t: "msg", cid: `CIDM${i}`, ch: general.id, body: `missed-${i}` });
-  await A.wait((f) => f.t === "ack" && f.cid === "CIDM3");
-  const B2 = new Client("mikel-resumed");
-  await B2.connect(ws.id, mikelTok, { [general.id]: 6 });
-  const welcomeB2 = await B2.wait((f) => f.t === "welcome");
-  const missed = welcomeB2.missed?.[general.id] ?? [];
-  const missedBodies = missed.map((e) => e.msg?.body);
+  for (let i = 1; i <= 3; i++) chA.send({ t: "msg", cid: `CIDM${i}`, ch: general.id, body: `missed-${i}` });
+  await chA.wait((f) => f.t === "ack" && f.cid === "CIDM3");
+  const chB2 = new Client("mikel#general-resumed");
+  await chB2.connect(chPath(general.id), { t: "hello", tok: mikelTok, cursor: 6 });
+  const cwB2 = await chB2.wait((f) => f.t === "welcome");
+  const missedBodies = (cwB2.missed ?? []).map((e) => e.msg?.body);
   check("resume: missed replay has exactly the 3 messages",
     missedBodies.filter((b) => b?.startsWith("missed-")).length === 3, JSON.stringify(missedBodies));
+  // workspace welcome still aggregates unread from the ChannelHub
+  const B2 = new Client("mikel-ws-2");
+  await B2.connect(wsPath, { t: "hello", tok: mikelTok });
+  const welcomeB2 = await B2.wait((f) => f.t === "welcome");
   check("resume: unread count reflects cursor",
     welcomeB2.channels.find((c) => c.id === general.id).unread >= 3);
+  B.close(); // replaced by B2
 
   // ---- REST backfill
   const page = (await api("GET", `/w/${ws.id}/ch/${general.id}/messages?after_seq=0&limit=200`, { token: anaTok })).json;
@@ -297,19 +314,39 @@ async function main() {
   check("backfill: tombstone kept with empty body",
     page.messages.some((m) => m.deleted_at && m.body === ""));
 
+  // ---- history cache: before_seq pages are edge-cached (edits go stale ≤ 60 s)
+  const cacheURL = `/w/${ws.id}/ch/${general.id}/messages?before_seq=4&limit=2`;
+  const c1 = (await api("GET", cacheURL, { token: anaTok })).json;
+  const ackN2 = await chA.wait((f) => f.t === "ack" && f.cid === "CIDN2");
+  chA.send({ t: "edit", id: ackN2.id, body: "n-2 edited post-cache" });
+  await chA.wait((f) => f.t === "ev" && f.ev?.k === "message.edit" && f.ev.id === ackN2.id);
+  const c2 = (await api("GET", cacheURL, { token: anaTok })).json;
+  check("cache: before_seq page served stale from edge",
+    JSON.stringify(c1) === JSON.stringify(c2), "second fetch differed — cache missed");
+
   // ---- private channel isolation
   // (Ana has sent 9 messages in <10 s; let her 10-per-10s bucket decay first.)
   await sleep(10_200);
   const priv = (await api("POST", `/w/${ws.id}/channels`, { token: anaTok, body: { name: `secret-${tag}`, kind: "private" } })).json.channel;
-  check("channel: private created", !!priv?.id);
-  A.send({ t: "msg", cid: "CIDS1", ch: priv.id, body: "topsecret zaphod" });
-  await A.wait((f) => f.t === "ack" && f.cid === "CIDS1");
+  check("channel: private created", !!priv?.id && priv.member === true);
+  const chPriv = new Client("ana#priv");
+  await chPriv.connect(chPath(priv.id), { t: "hello", tok: anaTok });
+  await chPriv.wait((f) => f.t === "welcome");
+  chPriv.send({ t: "msg", cid: "CIDS1", ch: priv.id, body: "topsecret zaphod" });
+  await chPriv.wait((f) => f.t === "ack" && f.cid === "CIDS1");
   const searchMikel = (await api("GET", `/w/${ws.id}/search?q=zaphod`, { token: mikelTok })).json;
   check("private: hidden from non-member search", searchMikel.results.length === 0);
   const msgsMikel = await api("GET", `/w/${ws.id}/ch/${priv.id}/messages`, { token: mikelTok });
   check("private: messages 403 for non-member", msgsMikel.status === 403);
-  // add mikel → now visible
+  // non-member cannot even open the channel socket
+  const chPrivMikel = new Client("mikel#priv-denied");
+  await chPrivMikel.connect(chPath(priv.id), { t: "hello", tok: mikelTok });
+  const closedPriv = await chPrivMikel.waitClose();
+  check("private: channel socket 4003 for non-member", closedPriv.code === 4003, `got ${closedPriv.code}`);
+  // add mikel → now visible; his workspace socket learns via channel.new
   await api("POST", `/w/${ws.id}/ch/${priv.id}/members`, { token: anaTok, body: { user_id: mikel.user.id } });
+  const evChNew = await B2.wait((f) => f.t === "ev" && f.ev?.k === "channel.new" && f.ev.channel?.id === priv.id);
+  check("private: added member gets channel.new on workspace socket", evChNew.ev.channel.member === true);
   const searchMikel2 = (await api("GET", `/w/${ws.id}/search?q=zaphod`, { token: mikelTok })).json;
   check("private: visible after member add", searchMikel2.results.length === 1);
 
@@ -317,10 +354,9 @@ async function main() {
   const s1 = (await api("GET", `/w/${ws.id}/search?q=edited`, { token: mikelTok })).json;
   check("search: finds edited body", s1.results.some((r) => r.msg.id === ack1.id));
 
-  // ---- FTS5 vs LIKE probe (informational, not a check): FTS5 matches token
-  // prefixes only, LIKE matches substrings — a mid-word fragment separates them.
-  A.send({ t: "msg", cid: "CIDFTS", ch: general.id, body: `xyzzyplugh${tag}` });
-  await A.wait((f) => f.t === "ack" && f.cid === "CIDFTS");
+  // ---- FTS5 vs LIKE probe (informational, not a check)
+  chA.send({ t: "msg", cid: "CIDFTS", ch: general.id, body: `xyzzyplugh${tag}` });
+  await chA.wait((f) => f.t === "ack" && f.cid === "CIDFTS");
   const ftsProbe = (await api("GET", `/w/${ws.id}/search?q=zzyplugh`, { token: anaTok })).json;
   console.log(`INFO search backend: ${ftsProbe.results.length > 0
     ? "LIKE fallback (mid-word substring matched)" : "FTS5 (mid-word substring not matched)"}`);
@@ -331,10 +367,10 @@ async function main() {
   check("dm: idempotent canonical channel", dm.id === dm2.id && dm.kind === "dm");
 
   // ---- rate limit: 11th rapid message rejected
-  const C = new Client("rate");
+  const C = new Client("rate#general");
   const rateUser = (await devAuth(`rate_${tag}`, "Rate")).json;
   await api("POST", "/invites/redeem", { token: rateUser.access, body: { code: invite.code } });
-  await C.connect(ws.id, rateUser.access);
+  await C.connect(chPath(general.id), { t: "hello", tok: rateUser.access });
   await C.wait((f) => f.t === "welcome");
   for (let i = 1; i <= 11; i++) C.send({ t: "msg", cid: `CIDR${i}`, ch: general.id, body: `spam-${i}` });
   const rl = await C.wait((f) => f.t === "err" && f.code === "rate_limited");
@@ -342,22 +378,22 @@ async function main() {
   C.close();
 
   // ---- oversize frame → 1009
-  const D = new Client("oversize");
-  await D.connect(ws.id, anaTok);
+  const D = new Client("oversize#general");
+  await D.connect(chPath(general.id), { t: "hello", tok: anaTok });
   await D.wait((f) => f.t === "welcome");
   D.send({ t: "msg", cid: "CIDBIG", ch: general.id, body: "x".repeat(20000) });
   const closedBig = await D.waitClose();
   check("oversize frame → close 1009", closedBig.code === 1009, `got ${closedBig.code}`);
 
-  // ---- bad hello → 4001
-  const E = new Client("badtok");
-  await E.connect(ws.id, "t1.bogus.bogus");
+  // ---- bad hello → 4001 (channel socket)
+  const E = new Client("badtok#general");
+  await E.connect(chPath(general.id), { t: "hello", tok: "t1.bogus.bogus" });
   const closedBad = await E.waitClose();
   check("bad token hello → close 4001", closedBad.code === 4001, `got ${closedBad.code}`);
 
-  // ---- unknown frames: server strikes, client-direction ignored
-  const F = new Client("strikes");
-  await F.connect(ws.id, anaTok);
+  // ---- unknown frames: server strikes on the channel socket
+  const F = new Client("strikes#general");
+  await F.connect(chPath(general.id), { t: "hello", tok: anaTok });
   await F.wait((f) => f.t === "welcome");
   F.send({ t: "nonsense" });
   const strikeErr = await F.wait((f) => f.t === "err" && f.code === "unknown_frame");
@@ -366,7 +402,7 @@ async function main() {
 
   // ================================================================ v0.4
 
-  // ---- profiles: PATCH /me + member.update fan-out
+  // ---- profiles: PATCH /me + member.update fan-out (workspace socket)
   const patched = await api("PATCH", "/me", { token: anaTok, body: { display_name: "Ana Basque", bio: "chef of #general" } });
   check("profile: PATCH /me", patched.status === 200 && patched.json.user.bio === "chef of #general");
   const evProfile = await B2.wait((f) => f.t === "ev" && f.ev?.k === "member.update" && f.ev.user?.id === ana2.user.id);
@@ -409,9 +445,9 @@ async function main() {
   check("avatar: non-image type → 415", badType.status === 415);
 
   // ---- txoko-text v2 on the wire: mentions inside quote/bullet lines
-  A.send({ t: "msg", cid: "CIDQ1", ch: general.id, body: `> ~quoted~ ping @mikel_${tag}\n- item one` });
-  const ackQ = await A.wait((f) => f.t === "ack" && f.cid === "CIDQ1");
-  const evQ = await B2.wait((f) => f.t === "ev" && f.ev?.k === "message.new" && f.ev.msg.id === ackQ.id);
+  chA.send({ t: "msg", cid: "CIDQ1", ch: general.id, body: `> ~quoted~ ping @mikel_${tag}\n- item one` });
+  const ackQ = await chA.wait((f) => f.t === "ack" && f.cid === "CIDQ1");
+  const evQ = await chB2.wait((f) => f.t === "ev" && f.ev?.k === "message.new" && f.ev.msg.id === ackQ.id);
   check("text v2: mention inside quote line extracted", evQ.ev.msg.mentions.includes(mikel.user.id));
 
   // ---- search: filters + snippets
@@ -426,8 +462,8 @@ async function main() {
     sIn.results.every((r) => r.channel_name === "general"));
   const sUnknown = (await api("GET", `/w/${ws.id}/search?q=${q("from:@nobody kaixo")}`, { token: mikelTok })).json;
   check("search: unknown from: → empty", sUnknown.results.length === 0);
-  A.send({ t: "msg", cid: "CIDL1", ch: general.id, body: `release notes https://example.com/r${tag}` });
-  await A.wait((f) => f.t === "ack" && f.cid === "CIDL1");
+  chA.send({ t: "msg", cid: "CIDL1", ch: general.id, body: `release notes https://example.com/r${tag}` });
+  await chA.wait((f) => f.t === "ack" && f.cid === "CIDL1");
   const sLink = (await api("GET", `/w/${ws.id}/search?q=${q("has:link release")}`, { token: anaTok })).json;
   check("search: has:link", sLink.results.length >= 1 &&
     sLink.results.every((r) => r.msg.body.includes("http")));
@@ -454,7 +490,7 @@ async function main() {
   const restPost = await api("POST", `/w/${ws.id}/ch/${general.id}/messages`,
     { token: pat, body: { body: "posted via *REST*", cid: "CIDREST1" } });
   check("rest post: created", restPost.status === 200 && restPost.json.message?.seq > 0);
-  const evRest = await B2.wait((f) => f.t === "ev" && f.ev?.k === "message.new" && f.ev.msg.id === restPost.json.message.id);
+  const evRest = await chB2.wait((f) => f.t === "ev" && f.ev?.k === "message.new" && f.ev.msg.id === restPost.json.message.id);
   check("rest post: broadcast over WS", evRest.ev.msg.author === ana2.user.id);
   const restDup = await api("POST", `/w/${ws.id}/ch/${general.id}/messages`,
     { token: pat, body: { body: "different body, same cid", cid: "CIDREST1" } });
@@ -465,7 +501,7 @@ async function main() {
   await api("DELETE", `/tokens/${patCreate.json.id}`, { token: anaTok });
   check("pat: revoked → 401", (await api("GET", "/me", { token: pat })).status === 401);
 
-  // ---- incoming webhooks
+  // ---- incoming webhooks (queued delivery: 202, then the bot's message lands)
   const whCreate = await api("POST", `/w/${ws.id}/webhooks`,
     { token: anaTok, body: { channel_id: general.id, name: "CI Reporter" } });
   check("webhook: created (whk_ prefix)",
@@ -474,9 +510,9 @@ async function main() {
   check("webhook: bot user kind=bot", wh.bot?.kind === "bot");
   check("webhook: member cannot create",
     (await api("POST", `/w/${ws.id}/webhooks`, { token: mikelTok, body: { channel_id: general.id, name: "X" } })).status === 403);
-  const evBotJoin = await B2.wait((f) => f.t === "ev" && f.ev?.k === "member.join" && f.ev.user?.id === wh.bot.id, 4000)
+  const evBotJoin = await chB2.wait((f) => f.t === "ev" && f.ev?.k === "member.join" && f.ev.user?.id === wh.bot.id, 4000)
     .then(() => true).catch(() => false);
-  check("webhook: bot member.join broadcast", evBotJoin);
+  check("webhook: bot member.join broadcast on channel socket", evBotJoin);
 
   const hookPost = await fetch(`${BASE}/api/v1/hooks/${wh.id}`, {
     method: "POST",
@@ -484,11 +520,13 @@ async function main() {
     body: JSON.stringify({ text: `build *green* @ana_${tag}` }),
   });
   const hookJson = await hookPost.json();
-  check("webhook: post creates message as bot",
-    hookPost.status === 200 && hookJson.message?.author === wh.bot.id);
-  const evHook = await B2.wait((f) => f.t === "ev" && f.ev?.k === "message.new" && f.ev.msg.id === hookJson.message.id);
-  check("webhook: broadcast to members", evHook.ev.msg.author === wh.bot.id);
-  check("webhook: mentions in hook text extracted", hookJson.message.mentions.includes(ana2.user.id));
+  check("webhook: ingest accepted", (hookPost.status === 202 && hookJson.queued === true) ||
+    (hookPost.status === 200 && !!hookJson.message)); // 200 = sync fallback (no queue bound)
+  const evHook = await chB2.wait(
+    (f) => f.t === "ev" && f.ev?.k === "message.new" && f.ev.msg.author === wh.bot.id &&
+      f.ev.msg.body.includes("build"), 15000);
+  check("webhook: delivered to members (via queue)", evHook.ev.msg.kind === "text");
+  check("webhook: mentions in hook text extracted", evHook.ev.msg.mentions.includes(ana2.user.id));
   const hookBad = await fetch(`${BASE}/api/v1/hooks/${wh.id}`, {
     method: "POST",
     headers: { "content-type": "application/json", authorization: "Bearer whk_bogus" },
@@ -506,34 +544,35 @@ async function main() {
   // ================================================================ v0.5 (IRC layer)
 
   // ---- /me action messages: kind carried end-to-end
-  A.send({ t: "msg", cid: "CIDME1", ch: general.id, body: "waves at the room", kind: "me" });
-  const ackMe = await A.wait((f) => f.t === "ack" && f.cid === "CIDME1");
+  chA.send({ t: "msg", cid: "CIDME1", ch: general.id, body: "waves at the room", kind: "me" });
+  const ackMe = await chA.wait((f) => f.t === "ack" && f.cid === "CIDME1");
   check("me: action acked", ackMe.seq > 0);
-  const evMe = await B2.wait((f) => f.t === "ev" && f.ev?.k === "message.new" && f.ev.msg.id === ackMe.id);
+  const evMe = await chB2.wait((f) => f.t === "ev" && f.ev?.k === "message.new" && f.ev.msg.id === ackMe.id);
   check("me: kind preserved on the wire", evMe.ev.msg.kind === "me" && evMe.ev.msg.body === "waves at the room");
   const pageMe = (await api("GET", `/w/${ws.id}/ch/${general.id}/messages?after_seq=0&limit=200`, { token: anaTok })).json;
   check("me: kind persisted (backfill)", pageMe.messages.some((m) => m.id === ackMe.id && m.kind === "me"));
 
-  // ---- /topic: broadcast, persisted to welcome, single-lined
-  A.send({ t: "topic", ch: general.id, topic: "the town square" });
-  const evTopic = await B2.wait((f) => f.t === "ev" && f.ev?.k === "channel.topic" && f.ev.ch === general.id);
+  // ---- /topic: broadcast on the channel socket, persisted to the directory
+  chA.send({ t: "topic", ch: general.id, topic: "the town square" });
+  const evTopic = await chB2.wait((f) => f.t === "ev" && f.ev?.k === "channel.topic" && f.ev.ch === general.id);
   check("topic: broadcast with setter", evTopic.ev.topic === "the town square" && evTopic.ev.by === ana2.user.id);
-  const G = new Client("topic-check");
-  await G.connect(ws.id, mikelTok);
+  await sleep(400); // directory sync (ChannelHub → WorkspaceHub) is fire-and-forget
+  const G = new Client("topic-check-ws");
+  await G.connect(wsPath, { t: "hello", tok: mikelTok });
   const welcomeG = await G.wait((f) => f.t === "welcome");
   check("topic: persisted to welcome",
     welcomeG.channels.find((c) => c.id === general.id)?.topic === "the town square");
-  A.send({ t: "topic", ch: general.id, topic: "line1\nline2\ttab" });
-  const evTopic2 = await B2.wait((f) => f.t === "ev" && f.ev?.k === "channel.topic" && f.ev.topic !== "the town square");
+  chA.send({ t: "topic", ch: general.id, topic: "line1\nline2\ttab" });
+  const evTopic2 = await chB2.wait((f) => f.t === "ev" && f.ev?.k === "channel.topic" && f.ev.topic !== "the town square");
   check("topic: control chars single-lined",
     !evTopic2.ev.topic.includes("\n") && !evTopic2.ev.topic.includes("\t"), evTopic2.ev.topic);
 
-  // ---- /away: broadcast, in welcome away-map, cleared by empty reason
+  // ---- /away: workspace-socket scope
   A.send({ t: "away", reason: "lunch" });
   const awayEv = await B2.wait((f) => f.t === "away" && f.user === ana2.user.id);
   check("away: broadcast with reason", awayEv.reason === "lunch");
-  const H = new Client("away-check");
-  await H.connect(ws.id, mikelTok);
+  const H = new Client("away-check-ws");
+  await H.connect(wsPath, { t: "hello", tok: mikelTok });
   const welcomeH = await H.wait((f) => f.t === "welcome");
   check("away: present in welcome away map", welcomeH.away?.[ana2.user.id] === "lunch");
   A.send({ t: "away", reason: "" });
@@ -544,6 +583,9 @@ async function main() {
 
   A.close();
   B2.close();
+  chA.close();
+  chB2.close();
+  chPriv.close();
 }
 
 main()
