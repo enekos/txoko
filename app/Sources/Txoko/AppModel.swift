@@ -65,8 +65,11 @@ final class AppModel {
     var busy = false
 
     init() {
-        let dir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
-            .appendingPathComponent("txoko")
+        // TXOKO_DATA_DIR: run against an isolated cache (demos, second account,
+        // dev against a local server) without touching the real one.
+        let dir = ProcessInfo.processInfo.environment["TXOKO_DATA_DIR"].map { URL(fileURLWithPath: $0) }
+            ?? FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+                .appendingPathComponent("txoko")
         store = try! SQLiteStore(path: dir.appendingPathComponent("cache.db").path)
         NotificationManager.shared.onOpen = { [weak self] ws, ch, msg in
             guard let self else { return }
