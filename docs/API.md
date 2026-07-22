@@ -66,6 +66,7 @@ Post through it — no other auth needed:
 curl -X POST $BASE/api/v1/hooks/$HOOK_ID \
   -H "Authorization: Bearer whk_…" \
   -d '{"text":"build ~failed~ *fixed* ✅"}'
+# → 202 {"ok":true,"queued":true} — delivery drains through a queue with retries
 ```
 
 (`{"token":"whk_…"}` in the body also works for callers that can't set

@@ -1,7 +1,8 @@
 import Foundation
 
-/// One WebSocket per workspace. Owns connect / hello / receive loop / reconnect
-/// with exponential backoff; emits decoded frames plus connection-state changes.
+/// One WebSocket: the workspace socket (chId == nil) or one channel socket
+/// (chId set). Owns connect / hello / receive loop / reconnect with exponential
+/// backoff; emits decoded frames plus connection-state changes.
 public final class WSClient: NSObject, @unchecked Sendable {
     public enum State: Equatable, Sendable {
         case idle, connecting, connected, backoff(seconds: Double)
@@ -14,6 +15,7 @@ public final class WSClient: NSObject, @unchecked Sendable {
 
     private let base: URL
     private let wsId: String
+    private let chId: String?
     private var task: URLSessionWebSocketTask?
     private var session: URLSession!
     private let lock = NSLock()
@@ -21,13 +23,15 @@ public final class WSClient: NSObject, @unchecked Sendable {
     private var closedByUs = false
     private var pingTimer: Timer?
 
-    /// Fresh token + resume cursors, fetched at (re)connect time by the owner.
-    public var helloProvider: (() async -> (tok: String, cursors: [String: Int64]))?
+    /// Fresh token + resume cursor, fetched at (re)connect time by the owner.
+    /// The cursor is only used on channel sockets (ignored on the workspace socket).
+    public var helloProvider: (() async -> (tok: String, cursor: Int64?))?
     public var handler: ((Event) -> Void)?
 
-    public init(base: URL, wsId: String) {
+    public init(base: URL, wsId: String, chId: String? = nil) {
         self.base = base
         self.wsId = wsId
+        self.chId = chId
         super.init()
         let cfg = URLSessionConfiguration.ephemeral
         cfg.timeoutIntervalForRequest = 30
@@ -56,7 +60,7 @@ public final class WSClient: NSObject, @unchecked Sendable {
         let scheme = base.scheme == "https" ? "wss" : "ws"
         guard var comps = URLComponents(url: base, resolvingAgainstBaseURL: false) else { return }
         comps.scheme = scheme
-        comps.path = "/api/v1/w/\(wsId)/ws"
+        comps.path = chId.map { "/api/v1/w/\(wsId)/ch/\($0)/ws" } ?? "/api/v1/w/\(wsId)/ws"
         guard let url = comps.url else { return }
 
         handler?(.state(.connecting))
@@ -68,8 +72,8 @@ public final class WSClient: NSObject, @unchecked Sendable {
         Task { [weak self] in
             guard let self else { return }
             guard let provider = self.helloProvider else { return }
-            let (tok, cursors) = await provider()
-            self.send(.hello(tok: tok, cursors: cursors.isEmpty ? nil : cursors))
+            let (tok, cursor) = await provider()
+            self.send(.hello(tok: tok, cursor: cursor))
             self.receiveLoop(on: t)
         }
     }
@@ -99,7 +103,10 @@ public final class WSClient: NSObject, @unchecked Sendable {
                     // Deliver the frame first so a welcome is fully applied
                     // before .connected fires (outbox drain relies on that).
                     self.handler?(.frame(frame))
-                    if case .welcome = frame {
+                    var welcomed = false
+                    if case .welcome = frame { welcomed = true }
+                    if case .channelWelcome = frame { welcomed = true }
+                    if welcomed {
                         self.lock.lock(); self.attempt = 0; self.lock.unlock()
                         self.handler?(.state(.connected))
                         self.startPing()

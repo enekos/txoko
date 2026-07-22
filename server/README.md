@@ -92,6 +92,7 @@ node -e 'const {generateKeyPairSync}=require("node:crypto");
 npx wrangler login                                  # once per machine
 npx wrangler d1 create txoko                        # once — paste id into wrangler.jsonc d1_databases
 npx wrangler d1 migrations apply DB --remote
+npx wrangler queues create txoko-hooks              # webhook delivery queue (v2)
 npx wrangler deploy
 npx wrangler secret put TXOKO_SIGNING_PRIVATE_JWK   # paste prod private JWK
 npx wrangler secret put DEV_AUTH_SECRET             # paste instance key
@@ -99,7 +100,7 @@ npx wrangler secret put DEV_AUTH_SECRET             # paste instance key
 
 ### Remote e2e
 
-Runs the full 45-check protocol suite against a deployed instance (no local boot,
+Runs the full 95-check protocol suite against a deployed instance (no local boot,
 no migrations; `https` base derives `wss` for WebSockets automatically):
 
 ```sh

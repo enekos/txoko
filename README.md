@@ -9,7 +9,7 @@ are built against).
 
 ```
 app/     SwiftUI macOS client (SPM, zero deps beyond the system)
-server/  Cloudflare Worker gate + WorkspaceHub DO + D1 (TypeScript, zero runtime deps)
+server/  Cloudflare Worker gate + WorkspaceHub + per-channel ChannelHub DOs + D1 (TypeScript, zero runtime deps)
 shared/  txoko-text conformance vectors (both parsers must pass)
 docs/    full product/architecture spec
 ```
@@ -53,9 +53,25 @@ an invite code (run a second dev-auth login from another machine/user to chat).
 | Suite | What | Count |
 |---|---|---|
 | `server: pnpm test` | txoko-text parser vs shared vectors | 46 |
-| `server: pnpm e2e` | full protocol against self-booted wrangler dev — auth rotation/reuse detection, invites, WS welcome/presence, ordering, idempotency, edit/del/react/typing/cursor, resume replay, backfill, private-channel isolation, search filters/snippets, DMs, rate limits, oversize/bad-token closes, profiles/avatars, PATs, REST post, webhooks, /me actions + /topic + /away | 89 |
-| `app: swift run txoko-tests` | parser vectors + ULID + store + frame codec + slash-command parser + notification policy | 137 |
+| `server: pnpm e2e` | full protocol against self-booted wrangler dev — auth rotation/reuse detection, invites, workspace+channel WS welcome/presence, ordering, idempotency, edit/del/react/typing/cursor, resume replay, backfill, edge-cached history, private-channel isolation, search filters/snippets, DMs, rate limits, oversize/bad-token closes, profiles/avatars, PATs, REST post, queued webhooks, /me actions + /topic + /away | 95 |
+| `app: swift run txoko-tests` | parser vectors + ULID + store + frame codec + slash-command parser + notification policy | 139 |
 | `app: swift run txoko-selftest <url>` | headless client core vs live server — optimistic send/ack, cross-client delivery, offline outbox, resume, /me + /topic + /away | 22 |
+
+## Architecture (protocol v2, 2026-07-22)
+
+- **Per-channel Durable Objects** (`ChannelHub`): every channel is its own DO with
+  its own SQLite (messages, reactions, cursors, FTS5), its own WebSockets, and an
+  in-memory seq counter + member set — a busy channel never burns another
+  channel's CPU, and channels land on different isolates automatically.
+- **Slim `WorkspaceHub`** per workspace: the workspace socket (presence, away,
+  `member.update`, `channel.new`), the channel directory + membership mirror,
+  welcome aggregation (parallel fan-out to ChannelHubs), and search merge.
+- **Edge-cached history**: `before_seq` message pages are cached in the Cache API
+  (60 s, per-user keys) — gap-fill reads mostly never touch a DO.
+- **Queued webhooks**: hook ingest returns 202 and drains through a Cloudflare
+  Queue with retries; a hibernated DO no longer stretches ingest latency.
+- **Usage guards**: 500 members / 200 channels per workspace, per-user rate
+  limits per channel — one abusive workspace can't eat the account quota.
 
 ## What the UX does
 
