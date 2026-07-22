@@ -113,6 +113,11 @@ export class WorkspaceHub {
     const url = new URL(req.url);
     const p = url.pathname;
 
+    // Lazy v1→v2 migration: channels born before per-channel DOs still have
+    // their members/messages in *this* DO's storage. Push them into their
+    // ChannelHubs once, then flag done. No-op for v2-born workspaces.
+    await this.ensureChannelsMigrated();
+
     if (req.headers.get("upgrade")?.toLowerCase() === "websocket") {
       const pair = new WebSocketPair();
       const [client, server] = Object.values(pair);
@@ -530,6 +535,71 @@ export class WorkspaceHub {
   }
 
   // ---------------------------------------------------------------- helpers
+
+  /// One-shot migration of pre-v2 channels into their ChannelHubs. v1 stored
+  /// messages/reactions/cursors in this DO's SQLite; those tables may not exist
+  /// in v2-born workspaces, so all v1 reads are probed. Idempotent on the
+  /// ChannelHub side (INSERT OR IGNORE), flagged here once complete.
+  private async ensureChannelsMigrated() {
+    if (this.one(`SELECT 1 FROM meta WHERE key = 'channels_migrated_v2'`)) return;
+    let hasV1 = true;
+    try { this.sql.exec(`SELECT 1 FROM messages LIMIT 1`); } catch { hasV1 = false; }
+
+    interface V1Msg {
+      id: string; cid: string | null; seq: number; author_id: string; kind: string;
+      body: string; thread_root: string | null; mentions: string;
+      created_at: number; edited_at: number | null; deleted_at: number | null;
+    }
+    const channels = this.all<ChannelRow>(`SELECT * FROM channels`);
+    for (const c of channels) {
+      const memberRows = this.all<MemberRow & { mrole: string }>(
+        `SELECT m.user_id, m.handle, m.display_name, m.bio, m.avatar, m.kind, m.role AS mrole
+         FROM channel_members cm JOIN members m ON m.user_id = cm.user_id
+         WHERE cm.channel_id = ?`, c.id);
+      const members = memberRows.map((m) => ({
+        user: {
+          id: m.user_id, handle: m.handle, display_name: m.display_name,
+          bio: m.bio ?? "", kind: m.kind ?? "user", avatar: m.avatar,
+        },
+        role: m.mrole,
+      }));
+      let messages: V1Msg[] = [];
+      let reactions: { message_id: string; user_id: string; emoji: string; at: number }[] = [];
+      let cursors: { user_id: string; last_read_seq: number; at: number }[] = [];
+      if (hasV1) {
+        messages = this.all<V1Msg>(
+          `SELECT id, cid, seq, author_id, kind, body, thread_root, mentions, created_at, edited_at, deleted_at
+           FROM messages WHERE channel_id = ? ORDER BY seq`, c.id);
+        reactions = this.all(
+          `SELECT message_id, user_id, emoji, at FROM reactions
+           WHERE message_id IN (SELECT id FROM messages WHERE channel_id = ?)`, c.id);
+        cursors = this.all(
+          `SELECT user_id, last_read_seq, at FROM read_cursors WHERE channel_id = ?`, c.id);
+      }
+      const channel = {
+        id: c.id, ws: this.workspaceId(), name: c.name, topic: c.topic,
+        kind: c.kind, created_by: c.created_by, created_at: c.created_at,
+        archived_at: c.archived_at,
+      };
+      const CHUNK = 400;
+      for (let i = 0; ; i += CHUNK) {
+        const slice = messages.slice(i, i + CHUNK);
+        const done = i + CHUNK >= messages.length;
+        const res = await this.channelHub(c.id).fetch(new Request("https://ch/internal/migrate", {
+          method: "POST",
+          body: JSON.stringify({
+            channel,
+            ...(i === 0 ? { members, reactions, cursors } : {}),
+            messages: slice,
+            done,
+          }),
+        }));
+        if (!res.ok) throw new Error(`channel migration failed for ${c.id}: ${res.status}`);
+        if (done) break;
+      }
+    }
+    this.sql.exec(`INSERT OR REPLACE INTO meta(key, value) VALUES ('channels_migrated_v2', '1')`);
+  }
 
   private workspaceId(): string {
     if (!this.wsId) {

@@ -165,6 +165,51 @@ export class ChannelHub {
         return json({ ok: true });
       }
 
+      // v1→v2 migration: bulk-load a channel's history from the old
+      // single-workspace DO. Idempotent (INSERT OR IGNORE everywhere) so
+      // re-running after a partial failure is safe.
+      if (p === "/internal/migrate" && req.method === "POST") {
+        const b = (await req.json()) as {
+          channel: ChannelJSON;
+          members?: { user: UserJSON; role: string }[];
+          messages?: (Omit<MsgRow, "mentions"> & { cid?: string | null; mentions?: string })[];
+          reactions?: { message_id: string; user_id: string; emoji: string; at: number }[];
+          cursors?: { user_id: string; last_read_seq: number; at: number }[];
+          done?: boolean;
+        };
+        this.sql.exec(`INSERT OR REPLACE INTO meta(key, value) VALUES ('channel', ?)`, JSON.stringify(b.channel));
+        this.channelCache = b.channel;
+        for (const m of b.members ?? []) this.upsertMember(m.user, m.role);
+        for (const msg of b.messages ?? []) {
+          this.sql.exec(
+            `INSERT OR IGNORE INTO messages(id, cid, seq, author_id, kind, body, thread_root, mentions, created_at, edited_at, deleted_at)
+             VALUES (?,?,?,?,?,?,?,?,?,?,?)`,
+            msg.id, msg.cid ?? null, msg.seq, msg.author_id, msg.kind, msg.body,
+            msg.thread_root ?? null, msg.mentions ?? "[]", msg.created_at,
+            msg.edited_at ?? null, msg.deleted_at ?? null);
+          if (this.ftsAvailable && !msg.deleted_at) {
+            try {
+              this.sql.exec(
+                `INSERT INTO messages_fts(id, body) SELECT ?, ? WHERE NOT EXISTS (SELECT 1 FROM messages_fts WHERE id = ?)`,
+                msg.id, msg.body, msg.id);
+            } catch { /* fts optional */ }
+          }
+        }
+        for (const r of b.reactions ?? []) {
+          this.sql.exec(`INSERT OR IGNORE INTO reactions(message_id, user_id, emoji, at) VALUES (?,?,?,?)`,
+            r.message_id, r.user_id, r.emoji, r.at);
+        }
+        for (const c of b.cursors ?? []) {
+          this.sql.exec(
+            `INSERT INTO read_cursors(user_id, last_read_seq, at) VALUES (?,?,?)
+             ON CONFLICT(user_id) DO UPDATE SET last_read_seq = MAX(last_read_seq, excluded.last_read_seq)`,
+            c.user_id, c.last_read_seq, c.at);
+        }
+        this.memberIds = null;
+        this.seqCache = null;
+        return json({ ok: true, done: b.done !== false });
+      }
+
       if (p === "/internal/member-add" && req.method === "POST") {
         const b = (await req.json()) as { user: UserJSON; role: string };
         const isNew = !this.one(`SELECT 1 FROM members WHERE user_id = ?`, b.user.id);
