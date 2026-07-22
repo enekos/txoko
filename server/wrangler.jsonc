@@ -3,15 +3,25 @@
   "main": "src/index.ts",
   "compatibility_date": "2025-07-01",
   "durable_objects": {
-    "bindings": [{ "name": "HUB", "class_name": "WorkspaceHub" }]
+    "bindings": [
+      { "name": "HUB", "class_name": "WorkspaceHub" },
+      { "name": "CHANNELS", "class_name": "ChannelHub" }
+    ]
   },
-  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["WorkspaceHub"] }],
+  "migrations": [
+    { "tag": "v1", "new_sqlite_classes": ["WorkspaceHub"] },
+    { "tag": "v2", "new_sqlite_classes": ["ChannelHub"] }
+  ],
   "d1_databases": [
     { "binding": "DB", "database_name": "txoko", "database_id": "da020c15-b017-46da-8a5e-8bef1f0a1fef" }
   ],
+  "queues": {
+    "producers": [{ "queue": "txoko-hooks", "binding": "HOOKS" }],
+    "consumers": [{ "queue": "txoko-hooks", "max_batch_size": 10, "max_batch_timeout": 5, "max_retries": 3 }]
+  },
   "vars": {
     "DEV_AUTH": "1",
-    "PROTO": "1",
+    "PROTO": "2",
     // PRODUCTION public key only (public keys are not secret). The private half
     // lives in `wrangler secret put TXOKO_SIGNING_PRIVATE_JWK` — never in this file.
     // Local dev: both halves of the DEV keypair come from `.dev.vars` (see
