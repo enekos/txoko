@@ -53,9 +53,9 @@ an invite code (run a second dev-auth login from another machine/user to chat).
 | Suite | What | Count |
 |---|---|---|
 | `server: pnpm test` | txoko-text parser vs shared vectors | 46 |
-| `server: pnpm e2e` | full protocol against self-booted wrangler dev — auth rotation/reuse detection, invites, WS welcome/presence, ordering, idempotency, edit/del/react/typing/cursor, resume replay, backfill, private-channel isolation, search filters/snippets, DMs, rate limits, oversize/bad-token closes, profiles/avatars, PATs, REST post, webhooks | 80 |
-| `app: swift run txoko-tests` | parser vectors + ULID + store + frame codec + notification policy | 106 |
-| `app: swift run txoko-selftest <url>` | headless client core vs live server — optimistic send/ack, cross-client delivery, offline outbox, resume | 18 |
+| `server: pnpm e2e` | full protocol against self-booted wrangler dev — auth rotation/reuse detection, invites, WS welcome/presence, ordering, idempotency, edit/del/react/typing/cursor, resume replay, backfill, private-channel isolation, search filters/snippets, DMs, rate limits, oversize/bad-token closes, profiles/avatars, PATs, REST post, webhooks, /me actions + /topic + /away | 89 |
+| `app: swift run txoko-tests` | parser vectors + ULID + store + frame codec + slash-command parser + notification policy | 137 |
+| `app: swift run txoko-selftest <url>` | headless client core vs live server — optimistic send/ack, cross-client delivery, offline outbox, resume, /me + /topic + /away | 22 |
 
 ## What the UX does
 
@@ -77,6 +77,16 @@ an invite code (run a second dev-auth login from another machine/user to chat).
   before:/after:date` filters, ranked results with highlighted snippets, ↑/↓/⏎ nav.
 - **Public API** (`docs/API.md`): `txk_` personal access tokens, REST message posting,
   and Slack-style incoming webhooks that post as BOT-badged bot users.
+- **IRC layer** — a keyboard-first power-user surface:
+  - **Slash commands** with a `/` autocomplete: `/me`, `/topic`, `/away` · `/back`,
+    `/msg` · `/dm`, `/join`, `/leave`, `/nick`, `/whois`, `/shrug` · `/tableflip` · `/unflip`,
+    `/help` (⌘/).
+  - **`/me` actions** render as a single italic line — `* nick waves`.
+  - **`/topic`** sets the channel topic (also click the topic in the header); shown to everyone.
+  - **`/away [reason]`** marks you away — surfaced on the member list, DM header, and profile card;
+    cleared by `/back` or disconnect.
+  - **Compact (IRC) view** (⌘⇧I): one dense `HH:MM  nick  message` line per message, nick
+    colored by a stable hash.
 
 ## Security notes (see SPEC §7)
 

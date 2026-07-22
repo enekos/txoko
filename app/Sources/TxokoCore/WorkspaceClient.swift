@@ -14,6 +14,7 @@ public final class WorkspaceClient: @unchecked Sendable {
         case channels               // channel list / unread counts changed
         case messages(ch: String)   // timeline of a channel changed
         case presence(Set<String>)
+        case away([String: String]) // uid → away reason (IRC /away)
         case typing(ch: String, user: String)
         case members
         case sendFailed(cid: String, code: String)
@@ -28,6 +29,7 @@ public final class WorkspaceClient: @unchecked Sendable {
     private var accessProvider: () async -> String
     private let lock = NSLock()
     private var presence: Set<String> = []
+    private var awayReasons: [String: String] = [:]
     private var knownMax: [String: Int64] = [:]
     private var backfilling: Set<String> = []
 
@@ -65,19 +67,26 @@ public final class WorkspaceClient: @unchecked Sendable {
         return presence
     }
 
+    /// uid → away reason for currently-away users (IRC /away).
+    public var currentAway: [String: String] {
+        lock.lock(); defer { lock.unlock() }
+        return awayReasons
+    }
+
     // MARK: - sending
 
     /// Optimistic send: local insert + outbox + wire (if connected). Returns the cid.
+    /// `kind` is "text" or "me" (an IRC-style /me action message).
     @discardableResult
-    public func sendMessage(ch: String, body: String, thread: String? = nil) -> String {
+    public func sendMessage(ch: String, body: String, thread: String? = nil, kind: String = "text") -> String {
         let cid = ULID.generate()
         let now = Int64(Date().timeIntervalSince1970 * 1000)
         // Provisional message: id == cid, seq just after the local max so it sorts last.
         let provisional = Message(id: cid, ch: ch, seq: store.maxSeq(wsId, ch: ch) + 1,
-                                  author: you.id, body: body, thread: thread, at: now)
+                                  author: you.id, kind: kind, body: body, thread: thread, at: now)
         store.upsertMessage(wsId, provisional, state: .sending, cid: cid)
-        store.enqueueOutbox(cid: cid, ws: wsId, ch: ch, body: body, thread: thread)
-        wsc.send(.msg(cid: cid, ch: ch, body: body, thread: thread))
+        store.enqueueOutbox(cid: cid, ws: wsId, ch: ch, body: body, thread: thread, kind: kind)
+        wsc.send(.msg(cid: cid, ch: ch, body: body, thread: thread, kind: kind))
         onChange?(.messages(ch: ch))
         return cid
     }
@@ -85,10 +94,16 @@ public final class WorkspaceClient: @unchecked Sendable {
     public func retry(cid: String) {
         for item in store.pendingOutbox(wsId) where item.cid == cid {
             store.markSending(wsId, cid: item.cid)
-            wsc.send(.msg(cid: item.cid, ch: item.ch, body: item.body, thread: item.thread))
+            wsc.send(.msg(cid: item.cid, ch: item.ch, body: item.body, thread: item.thread, kind: item.kind))
             onChange?(.messages(ch: item.ch))
         }
     }
+
+    /// IRC `/topic`: set the channel topic (broadcast back as a channel.topic event).
+    public func setTopic(ch: String, topic: String) { wsc.send(.topic(ch: ch, topic: topic)) }
+
+    /// IRC `/away`: mark self away with a reason (empty = back).
+    public func setAway(reason: String) { wsc.send(.away(reason: reason)) }
 
     public func edit(id: String, ch: String, body: String) {
         store.applyEdit(wsId, id: id, body: body, editedAt: Int64(Date().timeIntervalSince1970 * 1000))
@@ -134,6 +149,7 @@ public final class WorkspaceClient: @unchecked Sendable {
             store.upsertChannels(wsId, w.channels)
             lock.lock()
             presence = Set(w.presence)
+            awayReasons = w.away
             for c in w.channels { knownMax[c.id] = max(knownMax[c.id] ?? 0, c.latest_seq ?? 0) }
             lock.unlock()
             for (ch, events) in w.missed {
@@ -149,6 +165,7 @@ public final class WorkspaceClient: @unchecked Sendable {
             onChange?(.members)
             onChange?(.channels)
             onChange?(.presence(currentPresence))
+            onChange?(.away(currentAway))
 
         case let .ack(cid, id, ch, seq, at):
             store.resolveAck(wsId, cid: cid, id: id, seq: seq, at: at)
@@ -174,9 +191,19 @@ public final class WorkspaceClient: @unchecked Sendable {
             lock.lock()
             presence.formUnion(join)
             presence.subtract(leave)
+            for uid in leave { awayReasons[uid] = nil } // offline supersedes away
             let p = presence
+            let away = awayReasons
             lock.unlock()
             onChange?(.presence(p))
+            if !leave.isEmpty { onChange?(.away(away)) }
+
+        case let .away(user, reason):
+            lock.lock()
+            if reason.isEmpty { awayReasons[user] = nil } else { awayReasons[user] = reason }
+            let away = awayReasons
+            lock.unlock()
+            onChange?(.away(away))
 
         case let .err(code, _, cid):
             if let cid {
@@ -221,6 +248,9 @@ public final class WorkspaceClient: @unchecked Sendable {
         case let .cursor(ch, seq):
             store.setChannelRead(wsId, ch: ch, seq: seq)
             onChange?(.channels)
+        case let .channelTopic(ch, topic, _):
+            store.setChannelTopic(wsId, ch: ch, topic: topic)
+            onChange?(.channels)
         }
     }
 
@@ -257,7 +287,7 @@ public final class WorkspaceClient: @unchecked Sendable {
         var touched = Set<String>()
         for item in store.pendingOutbox(wsId) {
             store.markSending(wsId, cid: item.cid)
-            wsc.send(.msg(cid: item.cid, ch: item.ch, body: item.body, thread: item.thread))
+            wsc.send(.msg(cid: item.cid, ch: item.ch, body: item.body, thread: item.thread, kind: item.kind))
             touched.insert(item.ch)
         }
         for ch in touched { onChange?(.messages(ch: ch)) }

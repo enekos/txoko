@@ -45,6 +45,13 @@ struct TxokoApp: App {
                 Button("Next Unread Channel") { model.goNextUnread() }
                     .keyboardShortcut(.downArrow, modifiers: [.command, .shift])
                 Divider()
+                Button(model.compactMode ? "Comfortable View" : "Compact (IRC) View") {
+                    model.compactMode.toggle()
+                }
+                .keyboardShortcut("i", modifiers: [.command, .shift])
+                Button("Slash Commands…") { model.showSlashHelp = true }
+                    .keyboardShortcut("/", modifiers: .command)
+                Divider()
                 // ⌘1…⌘9 — Nth channel in sidebar order.
                 let jumpable = Array(model.sidebarChannels.prefix(9))
                 ForEach(Array(jumpable.enumerated()), id: \.element.id) { idx, ch in

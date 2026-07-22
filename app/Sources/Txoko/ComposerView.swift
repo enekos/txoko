@@ -127,11 +127,13 @@ struct ComposerView: View {
                 .focused($focused)
                 .onKeyPress(.return, phases: .down) { press in
                     if press.modifiers.contains(.shift) { return .ignored }
+                    if let s = selectedSlash { acceptSlash(s); return .handled }
                     if let s = selectedSuggestion { accept(s); return .handled }
                     submit()
                     return .handled
                 }
                 .onKeyPress(.tab, phases: .down) { _ in
+                    if let s = selectedSlash { acceptSlash(s); return .handled }
                     if let s = selectedSuggestion { accept(s); return .handled }
                     return .ignored
                 }
@@ -144,13 +146,15 @@ struct ComposerView: View {
                     return .ignored
                 }
                 .onKeyPress(.downArrow, phases: .down) { _ in
-                    guard !suggestions.isEmpty else { return .ignored }
-                    acIndex = (acIndex + 1) % suggestions.count
+                    let count = slashSuggestions.isEmpty ? suggestions.count : slashSuggestions.count
+                    guard count > 0 else { return .ignored }
+                    acIndex = (acIndex + 1) % count
                     return .handled
                 }
                 .onKeyPress(.upArrow, phases: .down) { press in
-                    if !suggestions.isEmpty {
-                        acIndex = (acIndex - 1 + suggestions.count) % suggestions.count
+                    let count = slashSuggestions.isEmpty ? suggestions.count : slashSuggestions.count
+                    if count > 0 {
+                        acIndex = (acIndex - 1 + count) % count
                         return .handled
                     }
                     // ⌘↑ (or plain ↑ in an empty composer) edits your last message.
@@ -169,10 +173,11 @@ struct ComposerView: View {
                               lineWidth: 1)
         )
         .overlay(alignment: .topLeading) {
-            if !suggestions.isEmpty {
-                autocompletePopup
-                    // Sit the popup's bottom on the editor's top edge.
-                    .alignmentGuide(.top) { $0[.bottom] + 6 }
+            // Sit the popup's bottom on the editor's top edge.
+            if !slashSuggestions.isEmpty {
+                slashPopup.alignmentGuide(.top) { $0[.bottom] + 6 }
+            } else if !suggestions.isEmpty {
+                autocompletePopup.alignmentGuide(.top) { $0[.bottom] + 6 }
             }
         }
     }
@@ -231,6 +236,66 @@ struct ComposerView: View {
         let list = suggestions
         guard !list.isEmpty else { return nil }
         return list[min(acIndex, list.count - 1)]
+    }
+
+    // MARK: - slash commands
+
+    /// True while typing the command word (`/to`), before the first space.
+    private var slashActive: Bool {
+        guard editingMessage == nil else { return false }
+        guard draft.hasPrefix("/"), !draft.hasPrefix("//") else { return false }
+        let rest = draft.dropFirst()
+        return !rest.contains(" ") && !rest.contains("\n")
+    }
+
+    private var slashSuggestions: [SlashCommand.Spec] {
+        guard slashActive else { return [] }
+        let q = draft.dropFirst().lowercased()
+        return SlashCommand.catalog.filter { q.isEmpty || $0.name.hasPrefix(q) }
+    }
+
+    private var selectedSlash: SlashCommand.Spec? {
+        let list = slashSuggestions
+        guard !list.isEmpty else { return nil }
+        return list[min(acIndex, list.count - 1)]
+    }
+
+    private func acceptSlash(_ spec: SlashCommand.Spec) {
+        draft = "/\(spec.name) "
+        selection = TextSelection(insertionPoint: draft.endIndex)
+        acIndex = 0
+        model.composerTyping()
+    }
+
+    private var slashPopup: some View {
+        VStack(spacing: 1) {
+            ForEach(Array(slashSuggestions.enumerated()), id: \.element.id) { idx, s in
+                Button {
+                    acceptSlash(s)
+                } label: {
+                    HStack(spacing: 8) {
+                        Text("/\(s.name)").font(.callout.monospaced().weight(.medium))
+                        if !s.args.isEmpty {
+                            Text(s.args).font(.callout.monospaced()).foregroundStyle(.tertiary)
+                        }
+                        Spacer(minLength: 8)
+                        Text(s.summary).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                    }
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 5)
+                    .background(idx == min(acIndex, slashSuggestions.count - 1)
+                                ? Color.accentColor.opacity(0.18) : .clear,
+                                in: RoundedRectangle(cornerRadius: 6))
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(5)
+        .frame(width: 380)
+        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 10))
+        .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(.quaternary))
+        .shadow(color: .black.opacity(0.18), radius: 10, y: 4)
     }
 
     private var autocompletePopup: some View {
@@ -333,7 +398,7 @@ struct ComposerView: View {
         }
         let text = draft.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { return }
-        model.send(text)
+        model.dispatch(text)
         draft = ""
         if let k = draftKey { model.store.saveDraft(k.ws, ch: k.ch, body: "") }
     }

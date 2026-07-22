@@ -4,6 +4,8 @@ import TxokoCore
 struct ChannelView: View {
     @Environment(AppModel.self) private var model
     @State private var showMembers = false
+    @State private var showTopicEditor = false
+    @State private var topicDraft = ""
 
     var body: some View {
         @Bindable var model = model
@@ -40,19 +42,18 @@ struct ChannelView: View {
                         Text("direct message").font(.headline)
                     }
                     if let peer, model.presence.contains(peer.id) {
-                        Text("● online").font(.caption).foregroundStyle(.green)
+                        if let reason = model.awayReason(peer.id) {
+                            Text(reason.isEmpty ? "● away" : "● away — \(reason)")
+                                .font(.caption).foregroundStyle(.orange).lineLimit(1)
+                        } else {
+                            Text("● online").font(.caption).foregroundStyle(.green)
+                        }
                     }
                 } else {
                     Image(systemName: ch.kind == .priv ? "lock.fill" : "number")
                         .foregroundStyle(.secondary)
                     Text(ch.name).font(.headline)
-                    if let topic = ch.topic, !topic.isEmpty {
-                        Text(topic)
-                            .font(.callout)
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
-                            .padding(.leading, 4)
-                    }
+                    topicButton(ch)
                 }
                 Spacer()
                 let online = model.presence.count
@@ -73,16 +74,61 @@ struct ChannelView: View {
         .padding(.horizontal, 14)
         .padding(.vertical, 9)
     }
+
+    /// Channel topic — click to edit (any member). Empty shows a faint prompt.
+    @ViewBuilder
+    private func topicButton(_ ch: Channel) -> some View {
+        let topic = ch.topic ?? ""
+        Button {
+            topicDraft = topic
+            showTopicEditor = true
+        } label: {
+            Text(topic.isEmpty ? "Set a topic…" : topic)
+                .font(.callout)
+                .foregroundStyle(topic.isEmpty ? AnyShapeStyle(.tertiary) : AnyShapeStyle(.secondary))
+                .lineLimit(1)
+                .padding(.leading, 4)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .help("Set the channel topic (or /topic)")
+        .popover(isPresented: $showTopicEditor, arrowEdge: .bottom) {
+            VStack(alignment: .leading, spacing: 10) {
+                Text("Topic for #\(ch.name)").font(.headline)
+                TextField("What's this channel about?", text: $topicDraft)
+                    .textFieldStyle(.roundedBorder)
+                    .frame(width: 320)
+                    .onSubmit { commitTopic() }
+                HStack {
+                    Spacer()
+                    Button("Cancel") { showTopicEditor = false }.keyboardShortcut(.cancelAction)
+                    Button("Set") { commitTopic() }.keyboardShortcut(.defaultAction)
+                }
+            }
+            .padding(14)
+        }
+    }
+
+    private func commitTopic() {
+        model.setTopic(topicDraft.trimmingCharacters(in: .whitespacesAndNewlines))
+        showTopicEditor = false
+    }
 }
 
 struct MemberListPopover: View {
     @Environment(AppModel.self) private var model
     @Environment(\.dismiss) private var dismiss
 
+    /// online-active (0) → away (1) → offline (2), then by handle.
+    private func rank(_ u: User) -> Int {
+        guard model.presence.contains(u.id) else { return 2 }
+        return model.isAway(u.id) ? 1 : 0
+    }
+
     private var members: [User] {
         model.users.values.sorted {
-            let a = model.presence.contains($0.id), b = model.presence.contains($1.id)
-            return a == b ? $0.handle < $1.handle : a
+            let ra = rank($0), rb = rank($1)
+            return ra == rb ? $0.handle < $1.handle : ra < rb
         }
     }
 
@@ -101,25 +147,34 @@ struct MemberListPopover: View {
 
     private func memberRow(_ u: User) -> some View {
         let online = model.presence.contains(u.id)
+        let away = model.awayReason(u.id)
         let isMe = u.id == model.you?.id
+        let dot: Color = !online ? Color(nsColor: .quaternaryLabelColor) : (away != nil ? .orange : .green)
         return HStack(spacing: 8) {
             ProfileTrigger(user: u) {
                 HStack(spacing: 8) {
                     ZStack(alignment: .bottomTrailing) {
                         Avatar(userId: u.id, name: u.display_name, size: 24)
                         Circle()
-                            .fill(online ? .green : Color(nsColor: .quaternaryLabelColor))
+                            .fill(dot)
                             .frame(width: 7, height: 7)
                             .overlay(Circle().strokeBorder(Color(nsColor: .windowBackgroundColor), lineWidth: 1.5))
                             .offset(x: 2, y: 2)
                     }
-                    Text(u.display_name + (isMe ? " (you)" : ""))
-                        .lineLimit(1)
-                    if u.isBot { BotBadge() }
-                    Text("@\(u.handle)")
-                        .font(.callout)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
+                    VStack(alignment: .leading, spacing: 1) {
+                        HStack(spacing: 6) {
+                            Text(u.display_name + (isMe ? " (you)" : "")).lineLimit(1)
+                            if u.isBot { BotBadge() }
+                            Text("@\(u.handle)")
+                                .font(.callout)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                        }
+                        if let away, !away.isEmpty {
+                            Text("away — \(away)")
+                                .font(.caption2).foregroundStyle(.orange).lineLimit(1)
+                        }
+                    }
                 }
             }
             Spacer(minLength: 4)
@@ -270,8 +325,9 @@ struct MessageListView: View {
             }
             MessageRow(
                 message: m,
-                grouped: isGrouped(m, prev: prev),
-                highlighted: highlighted == m.id
+                grouped: !model.compactMode && isGrouped(m, prev: prev),
+                highlighted: highlighted == m.id,
+                compact: model.compactMode
             )
             .id(m.id)
         }
@@ -331,13 +387,83 @@ struct MessageRow: View {
     let grouped: Bool
     var highlighted = false
     var inThread = false
+    var compact = false
 
     @State private var hovering = false
     @State private var showReactionPicker = false
 
     private var isMine: Bool { message.author == model.you?.id }
+    /// A single dense line: the IRC compact view, and all `/me` action messages.
+    private var dense: Bool { compact || message.kind == "me" }
 
     var body: some View {
+        content
+            .frame(width: nil, alignment: .leading)
+            .background(rowBackground)
+            .overlay(alignment: .topTrailing) {
+                if hovering || showReactionPicker, message.deleted_at == nil {
+                    HoverActions(message: message, inThread: inThread,
+                                 showReactionPicker: $showReactionPicker)
+                        .offset(x: -12, y: dense ? -6 : -10)
+                }
+            }
+            .onHover { hovering = $0 }
+            .animation(.easeOut(duration: 0.12), value: hovering)
+            .contextMenu { contextMenu }
+    }
+
+    @ViewBuilder
+    private var content: some View {
+        if dense { denseBody } else { fullBody }
+    }
+
+    // MARK: - dense / action line
+
+    @ViewBuilder
+    private var denseBody: some View {
+        HStack(alignment: .firstTextBaseline, spacing: 8) {
+            Text(TimeFmt.clock(message.at))
+                .font(.system(.caption2, design: .monospaced))
+                .foregroundStyle(.tertiary)
+                .frame(width: 42, alignment: .trailing)
+            VStack(alignment: .leading, spacing: 2) {
+                denseLine
+                    .textSelection(.enabled)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .opacity(message.state == .sending ? 0.6 : 1)
+                if !message.reactions.isEmpty { ReactionBar(message: message) }
+                if !inThread { threadPill }
+            }
+            Spacer(minLength: 0)
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, compact ? 1.5 : 3)
+    }
+
+    private var denseLine: Text {
+        if message.deleted_at != nil {
+            return Text("message deleted").italic().foregroundStyle(.tertiary)
+        }
+        let nick = model.displayName(message.author)
+        let color = Theme.avatarColor(message.author)
+        let rendered = RichText.render(message.body, myHandle: model.you?.handle)
+        if message.kind == "me" {
+            // IRC action: "* nick does something", the whole line italic.
+            return Text("\u{2217} ").foregroundStyle(.secondary)
+                + Text("\(nick) ").italic().foregroundStyle(color)
+                + rendered.italic()
+        }
+        var line = Text(nick).bold().foregroundStyle(color) + Text("  ") + rendered
+        if message.edited_at != nil {
+            line = line + Text("  (edited)").font(.caption2).foregroundStyle(.tertiary)
+        }
+        return line
+    }
+
+    // MARK: - full row
+
+    @ViewBuilder
+    private var fullBody: some View {
         HStack(alignment: .top, spacing: 10) {
             if grouped {
                 // Hover shows the timestamp where the avatar would be.
@@ -378,22 +504,8 @@ struct MessageRow: View {
             }
             Spacer(minLength: 0)
         }
-        .frame(width: nil, alignment: .leading)
         .padding(.horizontal, 14)
         .padding(.vertical, grouped ? 1.5 : 5)
-        .background(rowBackground)
-        .overlay(alignment: .topTrailing) {
-            // Keep the strip alive while the reaction popover is open (the
-            // pointer leaves the row to reach it).
-            if hovering || showReactionPicker, message.deleted_at == nil {
-                HoverActions(message: message, inThread: inThread,
-                             showReactionPicker: $showReactionPicker)
-                    .offset(x: -12, y: -10)
-            }
-        }
-        .onHover { hovering = $0 }
-        .animation(.easeOut(duration: 0.12), value: hovering)
-        .contextMenu { contextMenu }
     }
 
     @ViewBuilder

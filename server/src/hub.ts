@@ -53,8 +53,17 @@ interface MsgRow {
 
 const MAX_FRAME = 16 * 1024;
 const MAX_BODY = 8192;
+const MAX_TOPIC = 240;
+const MAX_AWAY = 140;
 const CHANNEL_RE = /^[a-z0-9][a-z0-9-]{0,63}$/;
+const MSG_KINDS = new Set(["text", "me"]);
 const QUICK_LIMIT = { msgs: { n: 10, windowMs: 10_000 }, reacts: { n: 30, windowMs: 60_000 } };
+
+/** Collapse control chars/newlines to single spaces and clamp — topics/away are one line. */
+function cleanLine(s: string, max: number): string {
+  // eslint-disable-next-line no-control-regex
+  return s.replace(/[\x00-\x1F\x7F]+/g, " ").replace(/\s+/g, " ").trim().slice(0, max);
+}
 
 export class WorkspaceHub {
   private ctx: DurableObjectState;
@@ -66,6 +75,7 @@ export class WorkspaceHub {
   private helloTimers = new Map<WebSocket, ReturnType<typeof setTimeout>>();
   private buckets = new Map<string, number[]>(); // rate-limit key → event timestamps
   private typingLast = new Map<string, number>(); // "uid/ch" → last broadcast
+  private awayReasons = new Map<string, string>(); // uid → away reason (best-effort, IRC /away)
   private presencePending: { join: Set<string>; leave: Set<string>; timer: ReturnType<typeof setTimeout> | null } =
     { join: new Set(), leave: new Set(), timer: null };
 
@@ -205,10 +215,11 @@ export class WorkspaceHub {
       const chMsg = p.match(/^\/ch\/([A-Z0-9]+)\/messages$/);
       if (chMsg && req.method === "GET") return this.restMessages(me.id, chMsg[1], url);
       if (chMsg && req.method === "POST") {
-        const b = (await req.json()) as { body?: string; thread?: string; cid?: string };
+        const b = (await req.json()) as { body?: string; thread?: string; cid?: string; kind?: string };
         const r = this.postMessage(me.id, chMsg[1], String(b.body ?? ""),
           typeof b.thread === "string" ? b.thread : null,
-          typeof b.cid === "string" && b.cid ? b.cid : null);
+          typeof b.cid === "string" && b.cid ? b.cid : null,
+          b.kind === "me" ? "me" : "text");
         if (!r.ok) {
           const status = r.code === "rate_limited" ? 429 : r.code === "not_a_member" ? 403 : 400;
           return err(status, r.code, r.message);
@@ -276,6 +287,8 @@ export class WorkspaceHub {
       case "react": this.handleReact(ws, att, f); break;
       case "typing": this.handleTyping(ws, att, f); break;
       case "cursor": this.handleCursor(ws, att, f); break;
+      case "topic": this.handleTopic(ws, att, f); break;
+      case "away": this.handleAway(ws, att, f); break;
       case "ping": this.sendTo(ws, { t: "pong" }); break;
       case "hello": break; // already authed; ignore
       default: this.strike(ws, "unknown_frame", `unknown frame type '${t}'`);
@@ -287,6 +300,7 @@ export class WorkspaceHub {
     if (timer) { clearTimeout(timer); this.helloTimers.delete(ws); }
     const att = (ws.deserializeAttachment() ?? { uid: null }) as Attachment;
     if (att.uid && !this.userHasOtherSockets(att.uid, ws)) {
+      this.awayReasons.delete(att.uid); // offline supersedes away
       this.queuePresence("leave", att.uid);
     }
   }
@@ -370,8 +384,14 @@ export class WorkspaceHub {
         .map((s) => ((s.deserializeAttachment() ?? {}) as Attachment).uid)
         .filter((u): u is string => !!u),
     )];
+    // Away reasons for currently-online users (IRC /away).
+    const away: Record<string, string> = {};
+    for (const uid of presence) {
+      const r = this.awayReasons.get(uid);
+      if (r) away[uid] = r;
+    }
 
-    return { t: "welcome", you, ws: workspace, members, presence, channels, missed };
+    return { t: "welcome", you, ws: workspace, members, presence, away, channels, missed };
   }
 
   // ---------------------------------------------------------------- frames
@@ -379,8 +399,9 @@ export class WorkspaceHub {
   /// Shared insert path for WS `msg` frames and REST/webhook posts.
   /// Broadcasts message.new to the channel (minus `except`).
   private postMessage(uid: string, ch: string, body: string, thread: string | null,
-                      cid: string | null, except?: WebSocket):
+                      cid: string | null, kind = "text", except?: WebSocket):
     { ok: true; row: MsgRow } | { ok: false; code: string; message: string } {
+    if (!MSG_KINDS.has(kind)) return { ok: false, code: "bad_kind", message: "unknown message kind" };
     // Idempotency first: a resent cid returns the original row and must not
     // consume rate-limit budget (retries after flaky networks are the norm).
     if (cid) {
@@ -419,7 +440,7 @@ export class WorkspaceHub {
     this.sql.exec(
       `INSERT INTO messages(id, cid, channel_id, seq, author_id, kind, body, thread_root, mentions, created_at)
        VALUES (?,?,?,?,?,?,?,?,?,?)`,
-      id, cid, ch, seq, uid, "text", body, root, JSON.stringify(mentionIds), at);
+      id, cid, ch, seq, uid, kind, body, root, JSON.stringify(mentionIds), at);
     if (this.ftsAvailable) {
       try { this.sql.exec(`INSERT INTO messages_fts(id, body) VALUES (?,?)`, id, body); } catch { /* fts optional */ }
     }
@@ -434,8 +455,9 @@ export class WorkspaceHub {
     const ch = String(f.ch ?? "");
     const body = String(f.body ?? "");
     const thread = typeof f.thread === "string" ? f.thread : null;
+    const kind = f.kind === "me" ? "me" : "text";
     if (!cid || !ch) { this.sendErr(ws, "bad_request", "cid and ch required", cid); return; }
-    const r = this.postMessage(att.uid!, ch, body, thread, cid, ws);
+    const r = this.postMessage(att.uid!, ch, body, thread, cid, kind, ws);
     if (!r.ok) { this.sendErr(ws, r.code, r.message, cid); return; }
     this.sendTo(ws, { t: "ack", cid, id: r.row.id, ch: r.row.channel_id, seq: r.row.seq, at: r.row.created_at });
   }
@@ -544,6 +566,33 @@ export class WorkspaceHub {
         this.sendTo(s, { t: "ev", ch, seq: clamped, ev: { k: "cursor", ch, seq: clamped } });
       }
     }
+  }
+
+  /// IRC `/topic`: any channel member may set the topic; broadcasts channel.topic.
+  private handleTopic(ws: WebSocket, att: Attachment, f: Record<string, unknown>) {
+    const ch = String(f.ch ?? "");
+    const topic = cleanLine(String(f.topic ?? ""), MAX_TOPIC);
+    const c = this.one<{ id: string; kind: string }>(`SELECT id, kind FROM channels WHERE id = ?`, ch);
+    if (!c) { this.sendErr(ws, "not_found", "channel not found"); return; }
+    if (c.kind === "dm") { this.sendErr(ws, "forbidden", "DMs have no topic"); return; }
+    if (!this.isChannelMember(ch, att.uid!)) {
+      this.sendErr(ws, "not_a_member", "join the channel to set its topic"); return;
+    }
+    this.sql.exec(`UPDATE channels SET topic = ? WHERE id = ?`, topic, ch);
+    this.broadcastToChannel(ch, {
+      t: "ev", ch, seq: this.maxSeq(ch),
+      ev: { k: "channel.topic", ch, topic, by: att.uid },
+    });
+  }
+
+  /// IRC `/away`: mark self away with an optional reason; empty reason = back.
+  /// State is in-memory (best-effort, like presence) and broadcast to everyone.
+  private handleAway(_ws: WebSocket, att: Attachment, f: Record<string, unknown>) {
+    const uid = att.uid!;
+    const reason = cleanLine(String(f.reason ?? ""), MAX_AWAY);
+    if (reason) this.awayReasons.set(uid, reason);
+    else this.awayReasons.delete(uid);
+    this.broadcastAll({ t: "away", user: uid, reason });
   }
 
   // ---------------------------------------------------------------- REST

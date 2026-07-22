@@ -171,6 +171,36 @@ func run() async throws {
     let hits = (try? await apiA.search(ws: ws.id, q: "kaixo")) ?? []
     check("search: finds earlier message", hits.contains { $0.msg.body.contains("kaixo") })
 
+    // --- IRC layer: /me action, /topic, /away through the client core
+    let bGotMe = hubB.expect { _ in
+        storeB.loadMessages(ws.id, ch: gen.id).contains { $0.kind == "me" && $0.body == "waves" }
+    }
+    _ = clientA.sendMessage(ch: gen.id, body: "waves", kind: "me")
+    check("me: action delivered to B with kind", bGotMe.wait())
+
+    let bGotTopic = hubB.expect { c in
+        if case .channels = c {
+            return storeB.loadChannels(ws.id).first { $0.id == gen.id }?.topic == "town square"
+        }
+        return false
+    }
+    clientA.setTopic(ch: gen.id, topic: "town square")
+    check("topic: set by A reaches B", bGotTopic.wait())
+
+    let bGotAway = hubB.expect { c in
+        if case .away(let map) = c { return map[a.user.id] == "lunch" }
+        return false
+    }
+    clientA.setAway(reason: "lunch")
+    check("away: A away reaches B with reason", bGotAway.wait())
+
+    let bBack = hubB.expect { c in
+        if case .away(let map) = c { return map[a.user.id] == nil }
+        return false
+    }
+    clientA.setAway(reason: "")
+    check("away: A back clears at B", bBack.wait())
+
     clientA.disconnect()
     clientB.disconnect()
 }

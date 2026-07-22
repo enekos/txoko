@@ -503,6 +503,45 @@ async function main() {
   });
   check("webhook: revoked → 401", hookDead.status === 401);
 
+  // ================================================================ v0.5 (IRC layer)
+
+  // ---- /me action messages: kind carried end-to-end
+  A.send({ t: "msg", cid: "CIDME1", ch: general.id, body: "waves at the room", kind: "me" });
+  const ackMe = await A.wait((f) => f.t === "ack" && f.cid === "CIDME1");
+  check("me: action acked", ackMe.seq > 0);
+  const evMe = await B2.wait((f) => f.t === "ev" && f.ev?.k === "message.new" && f.ev.msg.id === ackMe.id);
+  check("me: kind preserved on the wire", evMe.ev.msg.kind === "me" && evMe.ev.msg.body === "waves at the room");
+  const pageMe = (await api("GET", `/w/${ws.id}/ch/${general.id}/messages?after_seq=0&limit=200`, { token: anaTok })).json;
+  check("me: kind persisted (backfill)", pageMe.messages.some((m) => m.id === ackMe.id && m.kind === "me"));
+
+  // ---- /topic: broadcast, persisted to welcome, single-lined
+  A.send({ t: "topic", ch: general.id, topic: "the town square" });
+  const evTopic = await B2.wait((f) => f.t === "ev" && f.ev?.k === "channel.topic" && f.ev.ch === general.id);
+  check("topic: broadcast with setter", evTopic.ev.topic === "the town square" && evTopic.ev.by === ana2.user.id);
+  const G = new Client("topic-check");
+  await G.connect(ws.id, mikelTok);
+  const welcomeG = await G.wait((f) => f.t === "welcome");
+  check("topic: persisted to welcome",
+    welcomeG.channels.find((c) => c.id === general.id)?.topic === "the town square");
+  A.send({ t: "topic", ch: general.id, topic: "line1\nline2\ttab" });
+  const evTopic2 = await B2.wait((f) => f.t === "ev" && f.ev?.k === "channel.topic" && f.ev.topic !== "the town square");
+  check("topic: control chars single-lined",
+    !evTopic2.ev.topic.includes("\n") && !evTopic2.ev.topic.includes("\t"), evTopic2.ev.topic);
+
+  // ---- /away: broadcast, in welcome away-map, cleared by empty reason
+  A.send({ t: "away", reason: "lunch" });
+  const awayEv = await B2.wait((f) => f.t === "away" && f.user === ana2.user.id);
+  check("away: broadcast with reason", awayEv.reason === "lunch");
+  const H = new Client("away-check");
+  await H.connect(ws.id, mikelTok);
+  const welcomeH = await H.wait((f) => f.t === "welcome");
+  check("away: present in welcome away map", welcomeH.away?.[ana2.user.id] === "lunch");
+  A.send({ t: "away", reason: "" });
+  const backEv = await B2.wait((f) => f.t === "away" && f.user === ana2.user.id && f.reason === "");
+  check("away: cleared by empty reason", backEv.reason === "");
+  G.close();
+  H.close();
+
   A.close();
   B2.close();
 }

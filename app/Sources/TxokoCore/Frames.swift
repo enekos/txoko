@@ -4,12 +4,14 @@ import Foundation
 
 public enum ClientFrame: Sendable {
     case hello(tok: String, cursors: [String: Int64]?)
-    case msg(cid: String, ch: String, body: String, thread: String?)
+    case msg(cid: String, ch: String, body: String, thread: String?, kind: String = "text")
     case edit(id: String, body: String)
     case del(id: String)
     case react(id: String, emoji: String, on: Bool)
     case typing(ch: String)
     case cursor(ch: String, seq: Int64)
+    case topic(ch: String, topic: String)
+    case away(reason: String)
     case ping
 
     public func encode() -> Data {
@@ -18,14 +20,17 @@ public enum ClientFrame: Sendable {
         case let .hello(tok, cursors):
             o = ["t": "hello", "tok": tok]
             if let cursors, !cursors.isEmpty { o["cursors"] = cursors }
-        case let .msg(cid, ch, body, thread):
+        case let .msg(cid, ch, body, thread, kind):
             o = ["t": "msg", "cid": cid, "ch": ch, "body": body]
             if let thread { o["thread"] = thread }
+            if kind != "text" { o["kind"] = kind }
         case let .edit(id, body): o = ["t": "edit", "id": id, "body": body]
         case let .del(id): o = ["t": "del", "id": id]
         case let .react(id, emoji, on): o = ["t": "react", "id": id, "emoji": emoji, "on": on]
         case let .typing(ch): o = ["t": "typing", "ch": ch]
         case let .cursor(ch, seq): o = ["t": "cursor", "ch": ch, "seq": seq]
+        case let .topic(ch, topic): o = ["t": "topic", "ch": ch, "topic": topic]
+        case let .away(reason): o = ["t": "away", "reason": reason]
         case .ping: o = ["t": "ping"]
         }
         return try! JSONSerialization.data(withJSONObject: o)
@@ -37,6 +42,7 @@ public struct WelcomePayload: Sendable {
     public var workspace: Workspace
     public var members: [User]
     public var presence: [String]
+    public var away: [String: String]
     public var channels: [Channel]
     public var missed: [String: [ServerEvent]]
 }
@@ -51,6 +57,7 @@ public enum ServerEvent: Sendable {
     case memberLeave(userId: String, channel: String)
     case memberUpdate(user: User)
     case cursor(ch: String, seq: Int64)
+    case channelTopic(ch: String, topic: String, by: String)
 
     static func decode(_ ev: [String: Any]) -> ServerEvent? {
         guard let k = ev["k"] as? String else { return nil }
@@ -95,6 +102,10 @@ public enum ServerEvent: Sendable {
         case "cursor":
             guard let ch = ev["ch"] as? String, let seq = ev["seq"] as? NSNumber else { return nil }
             return .cursor(ch: ch, seq: seq.int64Value)
+        case "channel.topic":
+            guard let ch = ev["ch"] as? String else { return nil }
+            return .channelTopic(ch: ch, topic: (ev["topic"] as? String) ?? "",
+                                 by: (ev["by"] as? String) ?? "")
         default:
             return nil // forward compat: ignore unknown event kinds
         }
@@ -107,6 +118,7 @@ public enum ServerFrame: Sendable {
     case ev(ch: String, seq: Int64, event: ServerEvent)
     case typing(ch: String, user: String)
     case presence(join: [String], leave: [String])
+    case away(user: String, reason: String)
     case pong
     case err(code: String, message: String, cid: String?)
     case bye(code: Int, reason: String)
@@ -145,9 +157,13 @@ public enum ServerFrame: Sendable {
                     missed[ch] = evs.compactMap { ($0["ev"] as? [String: Any]).flatMap(ServerEvent.decode) ?? ServerEvent.decode($0) }
                 }
             }
+            var away: [String: String] = [:]
+            if let a = o["away"] as? [String: Any] {
+                for (uid, r) in a { if let reason = r as? String { away[uid] = reason } }
+            }
             return .welcome(WelcomePayload(
                 you: you, workspace: ws, members: users("members"),
-                presence: (o["presence"] as? [String]) ?? [],
+                presence: (o["presence"] as? [String]) ?? [], away: away,
                 channels: channels, missed: missed))
         case "ack":
             guard let cid = o["cid"] as? String, let id = o["id"] as? String,
@@ -163,6 +179,9 @@ public enum ServerFrame: Sendable {
             return .typing(ch: ch, user: user)
         case "presence":
             return .presence(join: (o["join"] as? [String]) ?? [], leave: (o["leave"] as? [String]) ?? [])
+        case "away":
+            guard let user = o["user"] as? String else { return nil }
+            return .away(user: user, reason: (o["reason"] as? String) ?? "")
         case "pong": return .pong
         case "err":
             return .err(code: (o["code"] as? String) ?? "unknown",

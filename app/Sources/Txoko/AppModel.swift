@@ -30,6 +30,7 @@ final class AppModel {
     var channels: [Channel] = []
     var users: [String: User] = [:]
     var presence: Set<String> = []
+    var away: [String: String] = [:]             // uid → away reason (IRC /away)
     var typing: [String: [String: Date]] = [:]   // ch → user → last typing
     var connection: WSClient.State = .idle
     var messages: [String: [Message]] = [:]      // ch → timeline (asc seq)
@@ -59,6 +60,12 @@ final class AppModel {
     var inviteCode: String?
     var toast: String?
     var showProfileEditor = false
+    var whoisUser: User?                 // /whois → profile sheet
+    var showSlashHelp = false            // /help
+    /// IRC "compact" timeline: one dense line per message. Persisted.
+    var compactMode = UserDefaults.standard.bool(forKey: "txoko.compact") {
+        didSet { UserDefaults.standard.set(compactMode, forKey: "txoko.compact") }
+    }
     let avatars = AvatarStore()
 
     var onboardingError: String?
@@ -115,6 +122,13 @@ final class AppModel {
 
     func handle(_ userId: String) -> String { users[userId]?.handle ?? "unknown" }
 
+    /// Away reason for a user, or nil if they're not away (IRC /away).
+    func awayReason(_ userId: String) -> String? {
+        guard let r = away[userId], !r.isEmpty else { return away[userId] == nil ? nil : "" }
+        return r
+    }
+    func isAway(_ userId: String) -> Bool { away[userId] != nil }
+
     /// For DM channels: the other participant.
     func dmPeer(_ channel: Channel) -> User? {
         guard channel.kind == .dm, let me = you?.id else { return nil }
@@ -157,6 +171,8 @@ final class AppModel {
         workspaces = []
         channels = []
         messages = [:]
+        presence = []
+        away = [:]
         activeWorkspaceId = nil
         activeChannelId = nil
     }
@@ -239,6 +255,8 @@ final class AppModel {
             if ch == activeChannelId, NSApp.isActive { markVisibleRead() }
         case .presence(let p):
             if wsId == activeWorkspaceId { presence = p }
+        case .away(let a):
+            if wsId == activeWorkspaceId { away = a }
         case let .typing(ch, user):
             guard wsId == activeWorkspaceId else { return }
             typing[ch, default: [:]][user] = Date()
@@ -330,6 +348,116 @@ final class AppModel {
         let trimmed = body.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, let ch = activeChannelId, let client = activeClient else { return }
         client.sendMessage(ch: ch, body: trimmed, thread: thread)
+    }
+
+    // MARK: - slash commands (IRC layer)
+
+    /// The composer's submit path: parse `/commands`, else send verbatim.
+    func dispatch(_ raw: String) {
+        switch SlashCommand.parse(raw) {
+        case .plain(let t):
+            send(t)
+        case .me(let action):
+            let a = action.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !a.isEmpty, let ch = activeChannelId, let client = activeClient else { return }
+            client.sendMessage(ch: ch, body: a, kind: "me")
+        case .topic(let t):
+            setTopic(t)
+        case .away(let reason):
+            setAway(reason)
+        case .back:
+            setAway("")
+        case .shrug, .tableflip, .unflip:
+            if let body = SlashCommand.parse(raw).textMacro { send(body) }
+        case .join(let name):
+            joinByName(name)
+        case .leave:
+            leaveActiveChannel()
+        case .dm(let handle, let text):
+            dmByHandle(handle, text: text)
+        case .nick(let name):
+            Task { await changeNick(name) }
+        case .whois(let handle):
+            showWhois(handle)
+        case .help:
+            showSlashHelp = true
+        case .unknown(let name):
+            toast = "Unknown command /\(name) — try /help"
+        }
+    }
+
+    func setTopic(_ text: String) {
+        guard let ch = activeChannel, let client = activeClient else { return }
+        guard ch.kind != .dm else { toast = "DMs have no topic"; return }
+        client.setTopic(ch: ch.id, topic: text)
+    }
+
+    /// Sets away on every connected workspace (your status is global to you).
+    func setAway(_ reason: String) {
+        for (_, c) in clients { c.setAway(reason: reason) }
+        toast = reason.isEmpty ? "You're back" : "Away: \(reason)"
+    }
+
+    private func joinByName(_ name: String) {
+        let clean = name.hasPrefix("#") ? String(name.dropFirst()) : name
+        guard !clean.isEmpty else { return }
+        if let existing = channels.first(where: { $0.name == clean && $0.kind != .dm }) {
+            if existing.member == true { activeChannelId = existing.id }
+            else { Task { await joinChannel(existing) } }
+        } else {
+            toast = "No channel #\(clean)"
+        }
+    }
+
+    private func leaveActiveChannel() {
+        guard let ch = activeChannel else { return }
+        guard ch.kind != .dm else { toast = "Close a DM from the sidebar"; return }
+        guard ch.name != "general" else { toast = "You can't leave #general"; return }
+        Task { await leaveChannel(ch) }
+    }
+
+    func leaveChannel(_ ch: Channel) async {
+        guard let api, let wsId = activeWorkspaceId else { return }
+        try? await api.leaveChannel(ws: wsId, ch: ch.id)
+        var updated = ch
+        updated.member = false
+        store.upsertChannels(wsId, [updated])
+        reloadChannels()
+        if activeChannelId == ch.id {
+            activeChannelId = channels.first { $0.member == true && $0.kind != .dm }?.id
+        }
+    }
+
+    private func dmByHandle(_ handle: String, text: String) {
+        let clean = handle.hasPrefix("@") ? String(handle.dropFirst()) : handle
+        guard let user = users.values.first(where: { $0.handle == clean.lowercased() }) else {
+            toast = "No one here with the handle @\(clean)"; return
+        }
+        Task {
+            await openDM(with: user)
+            if !text.isEmpty { send(text) }
+        }
+    }
+
+    private func changeNick(_ name: String) async {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, let api else { return }
+        do {
+            let u = try await api.updateProfile(displayName: trimmed)
+            applyProfileUpdate(u)
+            toast = "You're now \(trimmed)"
+        } catch {
+            toast = error.localizedDescription
+        }
+    }
+
+    private func showWhois(_ handle: String) {
+        let clean = handle.hasPrefix("@") ? String(handle.dropFirst()) : handle
+        if let user = users.values.first(where: { $0.handle == clean.lowercased() }) {
+            whoisUser = user
+        } else {
+            toast = "No one here with the handle @\(clean)"
+        }
     }
 
     func saveEdit(_ id: String, body: String) {

@@ -67,6 +67,7 @@ public final class SQLiteStore: @unchecked Sendable {
             "ALTER TABLE users ADD COLUMN bio TEXT DEFAULT ''",
             "ALTER TABLE users ADD COLUMN avatar TEXT",
             "ALTER TABLE users ADD COLUMN kind TEXT DEFAULT 'user'",
+            "ALTER TABLE outbox ADD COLUMN kind TEXT DEFAULT 'text'",
         ] {
             try? exec(ddl)
         }
@@ -298,6 +299,10 @@ public final class SQLiteStore: @unchecked Sendable {
         return out
     }
 
+    public func setChannelTopic(_ ws: String, ch: String, topic: String) {
+        q.sync { run("UPDATE channels SET topic=? WHERE ws=? AND id=?", [topic, ws, ch]) }
+    }
+
     public func setChannelRead(_ ws: String, ch: String, seq: Int64) {
         q.sync {
             run("""
@@ -432,21 +437,24 @@ public final class SQLiteStore: @unchecked Sendable {
         public var ch: String
         public var body: String
         public var thread: String?
+        public var kind: String = "text"
     }
 
-    public func enqueueOutbox(cid: String, ws: String, ch: String, body: String, thread: String?) {
+    public func enqueueOutbox(cid: String, ws: String, ch: String, body: String,
+                              thread: String?, kind: String = "text") {
         q.sync {
-            run("INSERT OR IGNORE INTO outbox(cid, ws, ch, body, thread, created_at) VALUES(?,?,?,?,?,?)",
-                [cid, ws, ch, body, thread, Int64(Date().timeIntervalSince1970 * 1000)])
+            run("INSERT OR IGNORE INTO outbox(cid, ws, ch, body, thread, kind, created_at) VALUES(?,?,?,?,?,?,?)",
+                [cid, ws, ch, body, thread, kind, Int64(Date().timeIntervalSince1970 * 1000)])
         }
     }
 
     public func pendingOutbox(_ ws: String) -> [OutboxItem] {
         var out: [OutboxItem] = []
         q.sync {
-            query("SELECT cid, ch, body, thread FROM outbox WHERE ws=? ORDER BY created_at", [ws]) { s in
+            query("SELECT cid, ch, body, thread, kind FROM outbox WHERE ws=? ORDER BY created_at", [ws]) { s in
                 out.append(OutboxItem(cid: self.text(s, 0), ws: ws, ch: self.text(s, 1),
-                                      body: self.text(s, 2), thread: self.textOpt(s, 3)))
+                                      body: self.text(s, 2), thread: self.textOpt(s, 3),
+                                      kind: self.textOpt(s, 4) ?? "text"))
             }
         }
         return out
